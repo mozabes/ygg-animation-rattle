@@ -110,4 +110,4 @@ first eight, and the rest are ygg-animation's heavy scenes and real files.
 | adrock | 3.9 (0.8) | 4.9 (1.1) | 10.5 (0.8) |
 
 In small scenes much of the time is the wait for the GPU, which is about 3 ms here for any player.
-`player.wasm` is 4.2 MB, or 1.7 MB gzipped.
+`player.wasm` is 2.2 MB, or 0.6 MB gzipped.
