@@ -287,9 +287,10 @@ pub struct Slot {
 pub enum Node {
     Draw(Draw),
     Clip(Clip),
-    Isolated(Isolated),
-    Slot(Slot),
-    Plane(Plane),
+    // In boxes, since each node is as large as the largest kind, and nearly all are draws.
+    Isolated(Box<Isolated>),
+    Slot(Box<Slot>),
+    Plane(Box<Plane>),
 }
 
 /// `body`, drawn into the top left `width` x `height` pixels of a transparent surface the size of the picture,

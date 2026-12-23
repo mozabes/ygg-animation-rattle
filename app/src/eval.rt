@@ -359,7 +359,7 @@ impl<'a> Eval<'a> {
             if !forced && opacity > 0.0 {
                 let name = slot_key(layer).to_string();
                 let (target_matrix, matrix, model, camera) = placement(comp, layer);
-                out.push(Node::Slot(sc::Slot {
+                out.push(Node::Slot(Box::new(sc::Slot {
                     kind: if slot.kind == SlotKind::Gpu { sc::SlotKind::Gpu } else { sc::SlotKind::Element },
                     time: frame / self.anim.frame_rate as f64,
                     path: format!("{}{name}", comp.inside.path),
@@ -371,7 +371,7 @@ impl<'a> Eval<'a> {
                     model,
                     camera,
                     opacity: opacity as f32,
-                }));
+                })));
             }
             return;
         }
@@ -432,7 +432,7 @@ impl<'a> Eval<'a> {
         draw(&mut body, 1.0, sc::Blend::Normal);
         let scene_masks = masks.iter().map(|m| scene_mask(m, world, frame)).collect();
         let matte = if has_matte { Some(self.scene_matte(comp, layer)) } else { None };
-        out.push(Node::Isolated(sc::Isolated { opacity: opacity as f32, blend: op, body, masks: scene_masks, filters, matte }));
+        out.push(Node::Isolated(Box::new(sc::Isolated { opacity: opacity as f32, blend: op, body, masks: scene_masks, filters, matte })));
     }
 
     /// What a shape layer draws, if nothing in it changes from one frame to the next.
@@ -471,16 +471,16 @@ impl<'a> Eval<'a> {
         let masks = drawn_masks(layer);
         if !masks.is_empty() {
             let masks = masks.iter().map(|m| scene_mask(m, flat, frame)).collect();
-            body = vec![Node::Isolated(sc::Isolated { opacity: 1.0, blend: sc::Blend::Normal, body, masks, filters: Vec::new(), matte: None })];
+            body = vec![Node::Isolated(Box::new(sc::Isolated { opacity: 1.0, blend: sc::Blend::Normal, body, masks, filters: Vec::new(), matte: None }))];
         }
         let size = |v: f64, most: u32| ((v * scale).ceil() as u32).clamp(1, most);
-        let plane = Node::Plane(sc::Plane { width: size(w, self.width), height: size(hgt, self.height), matrix, body });
+        let plane = Node::Plane(Box::new(sc::Plane { width: size(w, self.width), height: size(hgt, self.height), matrix, body }));
         let blend = blend_of(layer.blend_mode);
         let matte = (layer.matte_type != MatteType::None).then(|| self.scene_matte(comp, layer));
         if opacity >= 1.0 && blend == sc::Blend::Normal && matte.is_none() {
             out.push(plane);
         } else {
-            out.push(Node::Isolated(sc::Isolated { opacity: opacity as f32, blend, body: vec![plane], masks: Vec::new(), filters: Vec::new(), matte }));
+            out.push(Node::Isolated(Box::new(sc::Isolated { opacity: opacity as f32, blend, body: vec![plane], masks: Vec::new(), filters: Vec::new(), matte })));
         }
     }
 

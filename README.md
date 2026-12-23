@@ -93,7 +93,7 @@ first eight, and the rest are ygg-animation's heavy scenes and real files.
 | Scene | Rattle | Rust (wasm) | TypeScript |
 |---|---|---|---|
 | bent | 32.5 (27.0) | 41.0 (31.9) | 112.5 (83.2) |
-| confetti | 27.8 (22.7) | 181.7 (99.6) | 158.3 (100.3) |
+| confetti | 25.6 (20.5) | 181.7 (99.6) | 158.3 (100.3) |
 | cutouts | 17.8 (15.1) | 26.4 (18.6) | 187.4 (169.8) |
 | jellies | 9.9 (6.8) | 12.3 (6.4) | 26.2 (6.6) |
 | mandala | 14.7 (11.4) | 27.7 (21.5) | 59.5 (21.8) |
