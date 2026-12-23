@@ -15,6 +15,22 @@ pub struct Outline {
     points: Vec<Point>,
     /// Where each polygon ends.
     ends: Vec<usize>,
+    strokes: Strokes,
+}
+
+/// The strokes of the last frame. Working one out takes long, and most only move from one frame to
+/// the next, which doesn't change their outline.
+struct Strokes {
+    kept: Vec<Stroked>,
+    /// Which of them the next stroke of this frame should be.
+    next: usize,
+}
+
+struct Stroked {
+    contours: Vec<Contour>,
+    style: StrokeStyle,
+    scale: f32,
+    outline: Option<sk::Path>,
 }
 
 fn cubic(out: &mut Vec<Point>, p0: Point, p1: Point, p2: Point, p3: Point) {
@@ -35,7 +51,13 @@ fn cubic(out: &mut Vec<Point>, p0: Point, p1: Point, p2: Point, p3: Point) {
 
 impl Outline {
     pub fn new() -> Outline {
-        Outline { points: Vec::new(), ends: Vec::new() }
+        Outline { points: Vec::new(), ends: Vec::new(), strokes: Strokes { kept: Vec::new(), next: 0 } }
+    }
+
+    /// Call this before the shapes of a frame.
+    pub fn start_frame(&mut self) {
+        self.strokes.kept.truncate(self.strokes.next);
+        self.strokes.next = 0;
     }
 
     pub fn clear(&mut self) {
@@ -89,40 +111,23 @@ impl Outline {
 
     /// Adds a stroke's outline, to be filled non-zero.
     pub fn stroke(&mut self, contours: &[Contour], style: &StrokeStyle, m: &Affine) {
-        let Some(path) = path_of(contours) else { return };
         let scale = ((m.a * m.d - m.b * m.c).abs().sqrt() as f32).max(1e-3);
-        let stroke = sk::Stroke {
-            width: style.width as f32,
-            miter_limit: style.miter_limit.unwrap_or(10.0) as f32,
-            line_cap: match style.cap {
-                Cap::Butt => sk::LineCap::Butt,
-                Cap::Round => sk::LineCap::Round,
-                Cap::Square => sk::LineCap::Square,
-            },
-            line_join: match style.join {
-                Join::Miter => sk::LineJoin::Miter,
-                Join::Round => sk::LineJoin::Round,
-                Join::Bevel => sk::LineJoin::Bevel,
-            },
-            dash: None,
-        };
-        let mut dash = None;
-        if let Some((array, offset)) = &style.dash {
-            let mut array: Vec<f32> = array.iter().map(|v| *v as f32).collect();
-            if array.len() % 2 == 1 {
-                array.extend_from_within(..);
+        let i = self.strokes.next;
+        self.strokes.next += 1;
+        let known = self.strokes.kept.get(i).is_some_and(|it| it.scale == scale && it.style == *style && it.contours == contours);
+        if !known {
+            let made = Stroked { contours: contours.to_vec(), style: style.clone(), scale, outline: stroked(contours, style, scale) };
+            if i < self.strokes.kept.len() {
+                self.strokes.kept[i] = made;
+            } else {
+                self.strokes.kept.push(made);
             }
-            dash = sk::StrokeDash::new(array, *offset as f32);
         }
-        let path = match dash {
-            Some(dash) => match path.dash(&dash, scale) {
-                Some(it) => it,
-                None => return,
-            },
-            None => path,
-        };
-        let Some(outline) = path.stroke(&stroke, scale) else { return };
-        self.path(&outline, m);
+        // Taken out for a moment, since `path` changes the rest.
+        if let Some(outline) = self.strokes.kept[i].outline.take() {
+            self.path(&outline, m);
+            self.strokes.kept[i].outline = Some(outline);
+        }
     }
 
     fn path(&mut self, path: &sk::Path, m: &Affine) {
@@ -269,6 +274,42 @@ impl Turns {
         }
         true
     }
+}
+
+/// The outline of a stroke, before anything moves it.
+fn stroked(contours: &[Contour], style: &StrokeStyle, scale: f32) -> Option<sk::Path> {
+    let path = path_of(contours)?;
+    let stroke = sk::Stroke {
+        width: style.width as f32,
+        miter_limit: style.miter_limit.unwrap_or(10.0) as f32,
+        line_cap: match style.cap {
+            Cap::Butt => sk::LineCap::Butt,
+            Cap::Round => sk::LineCap::Round,
+            Cap::Square => sk::LineCap::Square,
+        },
+        line_join: match style.join {
+            Join::Miter => sk::LineJoin::Miter,
+            Join::Round => sk::LineJoin::Round,
+            Join::Bevel => sk::LineJoin::Bevel,
+        },
+        dash: None,
+    };
+    let mut dash = None;
+    if let Some((array, offset)) = &style.dash {
+        let mut array: Vec<f32> = array.iter().map(|v| *v as f32).collect();
+        if array.len() % 2 == 1 {
+            array.extend_from_within(..);
+        }
+        dash = sk::StrokeDash::new(array, *offset as f32);
+    }
+    let path = match dash {
+        Some(dash) => match path.dash(&dash, scale) {
+            Some(it) => it,
+            None => return None,
+        },
+        None => path,
+    };
+    path.stroke(&stroke, scale)
 }
 
 fn path_of(contours: &[Contour]) -> Option<sk::Path> {

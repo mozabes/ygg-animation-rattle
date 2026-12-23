@@ -60,7 +60,7 @@ impl Affine {
         if rad == 0.0 {
             return self;
         }
-        let (sin, cos) = rad.sin_cos();
+        let (sin, cos) = crate::trig::sin_cos(rad);
         self.mul(&Affine::new(cos, sin, -sin, cos, 0.0, 0.0))
     }
 

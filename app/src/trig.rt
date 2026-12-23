@@ -1,0 +1,44 @@
+//! Sine and cosine as FreeBSD's msun works them out, which is what most systems use. Rattle's own
+//! are exact to the last digit, but they need fused multiplication, which wasm doesn't have.
+//
+// The numbers and the method are from k_sin.c, k_cos.c and e_rem_pio2.c:
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved. Permission to use, copy,
+// modify, and distribute this software is freely granted, provided that this notice is preserved.
+
+fn sine(x: f64, tail: f64) -> f64 {
+    let z = x * x;
+    let w = z * z;
+    let r = 8.33333333332248946124e-03 + z * (-1.98412698298579493134e-04 + z * 2.75573137070700676789e-06)
+        + z * w * (-2.50507602534068634195e-08 + z * 1.58969099521155010221e-10);
+    let v = z * x;
+    x - ((z * (0.5 * tail - v * r) - tail) - v * -1.66666666666666324348e-01)
+}
+
+fn cosine(x: f64, tail: f64) -> f64 {
+    let z = x * x;
+    let w = z * z;
+    let r = z * (4.16666666666666019037e-02 + z * (-1.38888888888741095749e-03 + z * 2.48015872894767294178e-05))
+        + w * w * (-2.75573143513906633035e-07 + z * (2.08757232129817482790e-09 + z * -1.13596475577881948265e-11));
+    let half = 0.5 * z;
+    let w = 1.0 - half;
+    w + (((1.0 - w) - half) + (z * r - x * tail))
+}
+
+pub fn sin_cos(x: f64) -> (f64, f64) {
+    // Past this many turns the short way of taking them off isn't exact enough.
+    if !(x.abs() < 1e5) {
+        return x.sin_cos();
+    }
+    let turns = (x * 6.36619772367581382433e-01).round();
+    let r = x - turns * 1.57079632673412561417e+00;
+    let w = turns * 6.07710050650619224932e-11;
+    let y = r - w;
+    let tail = (r - y) - w;
+    let (s, c) = (sine(y, tail), cosine(y, tail));
+    match turns as i64 & 3 {
+        0 => (s, c),
+        1 => (c, -s),
+        2 => (-s, -c),
+        _ => (-c, s),
+    }
+}

@@ -24,6 +24,8 @@ export function open(bytes: Uint8Array) {
   const said = (print: () => void) => (print(), Buffer.concat(printed.splice(0)).toString().trimEnd());
   return {
     problem,
+    /** Works out a frame without drawing it, and its passes if `planned`. */
+    workOut: (frame: number, planned: boolean): number => its.work_out(player, frame, planned ? 1 : 0),
     animation: () => said(() => its.print(player)),
     scene: (frame: number) => said(() => its.print_scene(player, frame)),
   };

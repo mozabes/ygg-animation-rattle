@@ -12,7 +12,7 @@ const TYPES = { ".js": "text/javascript", ".wasm": "application/wasm", ".png": "
 export async function openPage(folders = {}) {
   const server = createServer((request, response) => {
     const path = decodeURIComponent(new URL(request.url, "http://x").pathname).slice(1);
-    if (path === "blank") return response.writeHead(200, { "content-type": "text/html" }).end("<!doctype html><body></body>");
+    if (path === "blank") return response.writeHead(200, { "content-type": "text/html" }).end("<!doctype html><script type=\"importmap\">{\"imports\":{\"flatbuffers\":\"/ygg-animation/node_modules/flatbuffers/mjs/flatbuffers.js\"}}</script><body></body>");
     const [head, ...rest] = path.split("/");
     const base = folders[head] ?? PROJECTS;
     const file = resolve(base, folders[head] ? rest.join("/") : path);

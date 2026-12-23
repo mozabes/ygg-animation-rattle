@@ -6,6 +6,7 @@
   "scripts": {
     "generate": "node --experimental-strip-types --no-warnings scripts/generate.ts",
     "rattle": "npm --prefix ../ygg-rattle-wasm run -s build -- $PWD/app/src/main.rt $PWD/public/player.wasm --with bytes=$PWD/bytes/src/lib.rt --with tiny_skia_path=$PWD/stroke/src/lib.rt",
+    "bench": "node scripts/bench.mjs",
     "prove": "npm --prefix ../ygg-rattle-wasm run -s prove -- $PWD/bytes",
     "oracle": "cargo build --release --manifest-path oracle/Cargo.toml",
     "test": "npm run rattle && npm run oracle && node --experimental-strip-types --no-warnings --test test/*.test.*"

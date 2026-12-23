@@ -68,7 +68,7 @@ export async function createPlayer(canvas, bytes, module) {
     /** Draws a frame, fitted into the canvas's pixels. */
     draw: (frame) => its.draw(player, frame),
     /** Works a frame out without drawing it, and returns how many things are in it. */
-    evaluate: (frame) => its.count_nodes(player, frame),
+    evaluate: (frame) => its.work_out(player, frame, 0),
     /** Resolves when the GPU has done everything so far. */
     finished: () => gpu.device.queue.onSubmittedWorkDone(),
     close() {

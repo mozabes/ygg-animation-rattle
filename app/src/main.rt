@@ -14,6 +14,7 @@ mod read;
 mod scene;
 mod space;
 mod space3;
+mod trig;
 
 use eval::{Frame, evaluate};
 use format::AnimationT;
@@ -29,6 +30,8 @@ mod js {
 
 pub struct Player {
     animation: AnimationT,
+    /// For measurements that need no GPU.
+    plan: plan::Plan,
     renderer: Option<Renderer>,
 }
 
@@ -48,7 +51,7 @@ pub unsafe extern "C" fn room_at(room: *mut Vec<u8>) -> *const u8 {
 pub unsafe extern "C" fn open(room: *mut Vec<u8>) -> *mut Player {
     let file = unsafe { Box::from_raw(room) };
     match read::decode(&file) {
-        Ok(animation) => Box::into_raw(Box::new(Player { animation, renderer: None })),
+        Ok(animation) => Box::into_raw(Box::new(Player { animation, plan: plan::Plan::new(), renderer: None })),
         Err(problem) => {
             let text = problem.text();
             unsafe { js::js_problem(text.as_ptr(), text.len()) };
@@ -115,19 +118,25 @@ pub unsafe extern "C" fn add_picture(player: *mut Player, index: u32, texture: u
 /// Draws a frame on the canvas, as large as fits.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn draw(player: *mut Player, frame: f64) {
-    let Player { animation, renderer } = unsafe { &mut *player };
+    let Player { animation, renderer, .. } = unsafe { &mut *player };
     let (width, height) = size();
     if let Some(renderer) = renderer {
         renderer.draw(&evaluate(&Frame::fitted(animation, width, height), frame));
     }
 }
 
-/// How long is `evaluate` alone, for a measurement: how many nodes it gives.
+/// Works out a frame and, with `planned`, the passes that would draw it, for measurements that need
+/// no GPU. Returns how many nodes or passes there are.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn count_nodes(player: *const Player, frame: f64) -> u32 {
-    let animation = unsafe { &(*player).animation };
-    let frame = evaluate(&Frame::fitted(animation, animation.width as u32, animation.height as u32), frame);
-    frame.count() as u32
+pub unsafe extern "C" fn work_out(player: *mut Player, frame: f64, planned: bool) -> u32 {
+    let Player { animation, plan, .. } = unsafe { &mut *player };
+    let scene = evaluate(&Frame::fitted(animation, animation.width as u32, animation.height as u32), frame);
+    if planned {
+        plan.frame(&scene, &[]);
+        plan.steps.len() as u32
+    } else {
+        scene.count() as u32
+    }
 }
 
 /// Prints the animation, for the tests.

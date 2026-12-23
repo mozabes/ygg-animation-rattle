@@ -95,15 +95,28 @@ fn opacity_of(t: Option<&TransformT>, frame: f64) -> f64 {
 
 struct Comp<'a> {
     layers: &'a [LayerT],
-    by_index: HashMap<i32, &'a LayerT>,
+    /// Layers by their `index`. Most compositions never look one up, so it is made at the first.
+    by_index: OnceCell<HashMap<i32, &'a LayerT>>,
     base: Affine,
     frame: f64,
-    worlds: RefCell<HashMap<*const LayerT, Affine>>,
+    /// What is worked out already, by the layer's place in `layers`.
+    worlds: RefCell<Vec<Option<Affine>>>,
     inside: Inside,
-    models: RefCell<HashMap<*const LayerT, Mat4>>,
+    models: RefCell<Vec<Option<Mat4>>>,
     camera: OnceCell<Camera>,
     /// While a tilted layer is drawn flat: that flat surface to the finished picture.
     flat: Cell<Option<Mat3>>,
+}
+
+impl<'a> Comp<'a> {
+    fn layer(&self, index: i32) -> Option<&'a LayerT> {
+        self.by_index.get_or_init(|| self.layers.iter().map(|l| (l.index, l)).collect()).get(&index).copied()
+    }
+
+    /// The place of one of its own layers.
+    fn place(&self, layer: &LayerT) -> usize {
+        (layer as *const LayerT as usize - self.layers.as_ptr() as usize) / size_of::<LayerT>()
+    }
 }
 
 /// The turn "auto orient" adds along the motion path.
@@ -124,12 +137,13 @@ fn parent_of<'a>(comp: &Comp<'a>, layer: &LayerT) -> Option<&'a LayerT> {
     if layer.parent_index < 0 {
         return None;
     }
-    comp.by_index.get(&layer.parent_index).copied().filter(|p| !std::ptr::eq(*p, layer))
+    comp.layer(layer.parent_index).filter(|p| !std::ptr::eq(*p, layer))
 }
 
 /// Layer space to composition space in three dimensions, including the parent chain.
 fn model_of(comp: &Comp<'_>, layer: &LayerT, depth: u32) -> Mat4 {
-    if let Some(m) = comp.models.borrow().get(&(layer as *const _)) {
+    let place = comp.place(layer);
+    if let Some(Some(m)) = comp.models.borrow().get(place) {
         return *m;
     }
     let own = local_matrix(layer.transform.as_deref(), comp.frame, orient_angle(layer, comp.frame));
@@ -137,7 +151,11 @@ fn model_of(comp: &Comp<'_>, layer: &LayerT, depth: u32) -> Mat4 {
         Some(p) if depth < 64 => mul4(&model_of(comp, p, depth + 1), &own),
         _ => own,
     };
-    comp.models.borrow_mut().insert(layer as *const _, model);
+    let mut models = comp.models.borrow_mut();
+    if models.is_empty() {
+        models.resize(comp.layers.len(), None);
+    }
+    models[place] = Some(model);
     model
 }
 
@@ -222,16 +240,17 @@ fn placement(comp: &Comp<'_>, layer: &LayerT) -> (Mat3, Mat3, Mat4, Option<Camer
 }
 
 fn layer_world(comp: &Comp<'_>, layer: &LayerT, depth: u32) -> Affine {
-    if let Some(w) = comp.worlds.borrow().get(&(layer as *const _)) {
-        return *w;
+    let place = comp.place(layer);
+    if let Some(w) = comp.worlds.borrow()[place] {
+        return w;
     }
-    let parent = if layer.parent_index >= 0 && depth < 64 { comp.by_index.get(&layer.parent_index).copied() } else { None };
+    let parent = if layer.parent_index >= 0 && depth < 64 { comp.layer(layer.parent_index) } else { None };
     let outer = match parent {
         Some(p) if !std::ptr::eq(p, layer) => layer_world(comp, p, depth + 1),
         _ => comp.base,
     };
     let world = outer.mul(&layer_local(layer, comp.frame));
-    comp.worlds.borrow_mut().insert(layer as *const _, world);
+    comp.worlds.borrow_mut()[place] = Some(world);
     world
 }
 
@@ -280,12 +299,12 @@ impl<'a> Eval<'a> {
     fn render_comp(&self, out: &mut Vec<Node>, inside: Inside, layers: &'a [LayerT], frame: f64, alpha: f64) {
         let comp = Comp {
             layers,
-            by_index: layers.iter().map(|l| (l.index, l)).collect(),
+            by_index: OnceCell::new(),
             base: inside.base,
             frame,
-            worlds: RefCell::new(HashMap::new()),
+            worlds: RefCell::new(vec![None; layers.len()]),
             inside,
-            models: RefCell::new(HashMap::new()),
+            models: RefCell::new(Vec::new()),
             camera: OnceCell::new(),
             flat: Cell::new(None),
         };
@@ -554,9 +573,9 @@ fn js_round_u8(v: f32) -> u8 {
 
 fn matte_source<'a>(comp: &Comp<'a>, layer: &LayerT) -> Option<&'a LayerT> {
     if layer.matte_parent >= 0 {
-        return comp.by_index.get(&layer.matte_parent).copied();
+        return comp.layer(layer.matte_parent);
     }
-    if let Some(l) = comp.by_index.get(&(layer.index - 1)) {
+    if let Some(l) = comp.layer(layer.index - 1) {
         return Some(l);
     }
     let pos = comp.layers.iter().position(|l| std::ptr::eq(l, layer))?;

@@ -110,6 +110,7 @@ impl Plan {
     /// Plans a frame, and returns the surface that it ends up on. Surfaces that the last frame
     /// didn't use are dropped, so their numbers change here and only here.
     pub fn frame(&mut self, scene: &Scene, pictures: &[PictureSize]) -> usize {
+        self.outline.start_frame();
         self.steps.clear();
         self.runs.clear();
         self.vertices.clear();
