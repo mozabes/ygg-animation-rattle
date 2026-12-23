@@ -1,0 +1,11 @@
+{
+  "name": "ygg-animation-rattle",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "generate": "node --experimental-strip-types --no-warnings scripts/generate.ts",
+    "rattle": "npm --prefix ../ygg-rattle-wasm run -s build -- $PWD/app/src/main.rt $PWD/public/player.wasm --with bytes=$PWD/bytes/src/lib.rt",
+    "prove": "npm --prefix ../ygg-rattle-wasm run -s prove -- $PWD/bytes"
+  }
+}

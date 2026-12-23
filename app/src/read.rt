@@ -1,0 +1,293 @@
+//! Turns the bytes of a `.yggab` file into an animation. `format.rt` says which tables there are,
+//! and the `bytes` crate does every read.
+
+use bytes::{Field, List, field, follow, list, read_u16, read_u32, read_u8};
+use crate::format::*;
+
+/// The deepest that tables may be inside each other.
+const DEEPEST: u32 = 64;
+/// How much a file may make in memory. Two offsets can lead to one place, so without a limit a
+/// small file could make something endless.
+const MOST: usize = 1 << 28;
+
+/// What went wrong, in the TypeScript reader's words where it has them.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Problem {
+    NotAnAnimation,
+    Damaged,
+    /// The file needs a feature that this can't draw.
+    Needs(&'static str),
+}
+
+impl Problem {
+    pub fn text(&self) -> String {
+        match self {
+            Problem::NotAnAnimation => String::from("These bytes are not a ygg-animation file (.yggab): they do not start with the YGGA tag. Is the URL right, and is it served as a binary file?"),
+            Problem::Damaged => String::from("The file is damaged."),
+            Problem::Needs(name) => format!("This file needs a feature this player does not have ({name}); update ygg-animation"),
+        }
+    }
+}
+
+pub struct Reader<'a> {
+    data: &'a [u8],
+    depth: u32,
+    left: usize,
+    damaged: bool,
+}
+
+impl<'a> Reader<'a> {
+    /// Goes into a table. After a refusal, the whole file is refused.
+    pub fn enter(&mut self) -> bool {
+        if self.damaged || self.depth == DEEPEST {
+            self.damaged = true;
+            return false;
+        }
+        self.depth += 1;
+        self.spend(64);
+        true
+    }
+
+    pub fn leave(&mut self) {
+        self.depth -= 1;
+    }
+
+    fn spend(&mut self, bytes: usize) -> bool {
+        if bytes > self.left {
+            self.damaged = true;
+            return false;
+        }
+        self.left -= bytes;
+        true
+    }
+
+    fn sure<T: Default>(&mut self, value: Option<T>) -> T {
+        if value.is_none() {
+            self.damaged = true;
+        }
+        value.unwrap_or_default()
+    }
+
+    pub fn field(&mut self, table: usize, number: u16, size: usize) -> Option<usize> {
+        match field(self.data, table, number, size) {
+            Field::Absent => None,
+            Field::At(at) => Some(at),
+            Field::Damaged => {
+                self.damaged = true;
+                None
+            }
+        }
+    }
+
+    pub fn table(&mut self, table: usize, number: u16) -> Option<usize> {
+        let at = self.field(table, number, 4)?;
+        let to = follow(self.data, at);
+        self.damaged |= to.is_none();
+        to
+    }
+
+    /// `memory` is what each item takes once it is read.
+    fn list(&mut self, table: usize, number: u16, size: u16, memory: usize) -> Option<List> {
+        let at = self.table(table, number)?;
+        let found = list(self.data, at, size);
+        self.damaged |= found.is_none();
+        let found = found?;
+        if self.spend(found.count * memory) { Some(found) } else { None }
+    }
+
+    pub fn f32_at(&mut self, at: usize) -> f32 {
+        let bits = read_u32(self.data, at);
+        f32::from_bits(self.sure(bits))
+    }
+
+    pub fn f32(&mut self, table: usize, number: u16, initial: f32) -> f32 {
+        match self.field(table, number, 4) {
+            Some(at) => self.f32_at(at),
+            None => initial,
+        }
+    }
+
+    pub fn u32(&mut self, table: usize, number: u16, initial: u32) -> u32 {
+        match self.field(table, number, 4) {
+            Some(at) => {
+                let found = read_u32(self.data, at);
+                self.sure(found)
+            }
+            None => initial,
+        }
+    }
+
+    pub fn i32(&mut self, table: usize, number: u16, initial: i32) -> i32 {
+        self.u32(table, number, initial as u32) as i32
+    }
+
+    pub fn u16(&mut self, table: usize, number: u16, initial: u16) -> u16 {
+        match self.field(table, number, 2) {
+            Some(at) => {
+                let found = read_u16(self.data, at);
+                self.sure(found)
+            }
+            None => initial,
+        }
+    }
+
+    pub fn u8(&mut self, table: usize, number: u16, initial: u8) -> u8 {
+        match self.field(table, number, 1) {
+            Some(at) => {
+                let found = read_u8(self.data, at);
+                self.sure(found)
+            }
+            None => initial,
+        }
+    }
+
+    pub fn i8(&mut self, table: usize, number: u16, initial: i8) -> i8 {
+        self.u8(table, number, initial as u8) as i8
+    }
+
+    pub fn bool(&mut self, table: usize, number: u16, initial: bool) -> bool {
+        self.u8(table, number, initial as u8) != 0
+    }
+
+    pub fn u8s(&mut self, table: usize, number: u16) -> Option<Vec<u8>> {
+        let List { start, count } = self.list(table, number, 1, 1)?;
+        Some(self.data[start..start + count].to_vec())
+    }
+
+    pub fn i16s(&mut self, table: usize, number: u16) -> Option<Vec<i16>> {
+        let List { start, count } = self.list(table, number, 2, 2)?;
+        Some((0..count).map(|i| read_u16(self.data, start + 2 * i).unwrap_or(0) as i16).collect())
+    }
+
+    pub fn f32s(&mut self, table: usize, number: u16) -> Option<Vec<f32>> {
+        let List { start, count } = self.list(table, number, 4, 4)?;
+        Some((0..count).map(|i| f32::from_bits(read_u32(self.data, start + 4 * i).unwrap_or(0))).collect())
+    }
+
+    pub fn text(&mut self, table: usize, number: u16) -> Option<String> {
+        let bytes = self.u8s(table, number)?;
+        let text = String::from_utf8(bytes).ok();
+        self.damaged |= text.is_none();
+        text
+    }
+
+    pub fn structs<T>(&mut self, table: usize, number: u16, size: u16, read: fn(&mut Reader<'a>, usize) -> T) -> Option<Vec<T>> {
+        let List { start, count } = self.list(table, number, size, size as usize)?;
+        Some((0..count).map(|i| read(self, start + i * size as usize)).collect())
+    }
+
+    pub fn tables<T>(&mut self, table: usize, number: u16, read: fn(&mut Reader<'a>, usize) -> T) -> Option<Vec<T>> {
+        let List { start, count } = self.list(table, number, 4, size_of::<T>())?;
+        let mut made = Vec::with_capacity(count);
+        for i in 0..count {
+            let Some(at) = follow(self.data, start + 4 * i) else {
+                self.damaged = true;
+                break;
+            };
+            made.push(read(self, at));
+        }
+        Some(made)
+    }
+}
+
+/// Reads a whole file, and says so if it can't be drawn as it should be.
+pub fn decode(data: &[u8]) -> Result<AnimationT, Problem> {
+    if data.len() < 8 || data[4..8] != *b"YGGA" {
+        return Err(Problem::NotAnAnimation);
+    }
+    let mut r = Reader { data, depth: 0, left: MOST, damaged: false };
+    let Some(root) = follow(data, 0) else { return Err(Problem::Damaged) };
+    let mut made = animation(&mut r, root);
+    if r.damaged {
+        return Err(Problem::Damaged);
+    }
+    expand_animation(&mut made);
+    Ok(made)
+}
+
+/// Steps per unit of a packed path coordinate.
+const STEPS: f32 = 64.0;
+
+/// `packed` steps to float `vertices` (src/pathcodec.ts `unpackVertices`).
+pub fn unpack_vertices(packed: &[i16], origin_x: i32, origin_y: i32) -> Vec<f32> {
+    let mut out = vec![0f32; packed.len()];
+    let (mut px, mut py) = (origin_x, origin_y);
+    for (k, chunk) in packed.chunks_exact(6).enumerate() {
+        px += chunk[0] as i32;
+        py += chunk[1] as i32;
+        let i = k * 6;
+        out[i] = px as f32 / STEPS;
+        out[i + 1] = py as f32 / STEPS;
+        for j in 2..6 {
+            out[i + j] = chunk[j] as f32 / STEPS;
+        }
+    }
+    out
+}
+
+fn expand_static(p: &mut StaticPathT) {
+    if let Some(packed) = p.packed.take().filter(|v| !v.is_empty()) {
+        p.vertices = Some(unpack_vertices(&packed, p.origin_x, p.origin_y));
+        p.origin_x = 0;
+        p.origin_y = 0;
+    }
+}
+
+fn expand_path_value(v: &mut PathValueT) {
+    match v {
+        PathValueT::StaticPath(p) => expand_static(p),
+        PathValueT::AnimatedPath(a) => {
+            for k in a.keyframes.iter_mut().flatten() {
+                if let Some(packed) = k.packed.take().filter(|v| !v.is_empty()) {
+                    k.vertices = Some(unpack_vertices(&packed, k.origin_x, k.origin_y));
+                    k.origin_x = 0;
+                    k.origin_y = 0;
+                }
+            }
+        }
+        PathValueT::NONE => {}
+    }
+}
+
+fn expand_shapes(shapes: &mut [ShapeT]) {
+    for s in shapes {
+        match &mut s.item {
+            ShapeItemT::PathShape(p) => expand_path_value(&mut p.path),
+            ShapeItemT::GroupShape(g) => {
+                if let Some(inner) = g.shapes.as_mut() {
+                    expand_shapes(inner);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn expand_layers(layers: &mut [LayerT]) {
+    for l in layers {
+        if let LayerContentT::ShapeLayer(sl) = &mut l.content {
+            if let Some(shapes) = sl.shapes.as_mut() {
+                expand_shapes(shapes);
+            }
+        }
+        for m in l.masks.iter_mut().flatten() {
+            expand_path_value(&mut m.path);
+        }
+    }
+}
+
+fn expand_animation(a: &mut AnimationT) {
+    if let Some(layers) = a.layers.as_mut() {
+        expand_layers(layers);
+    }
+    for pc in a.precomps.iter_mut().flatten() {
+        if let Some(layers) = pc.layers.as_mut() {
+            expand_layers(layers);
+        }
+    }
+    for g in a.glyphs.iter_mut().flatten() {
+        for p in g.paths.iter_mut().flatten() {
+            expand_static(p);
+        }
+    }
+}

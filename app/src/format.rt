@@ -1,0 +1,2980 @@
+//! Made by scripts/generate.ts from ygg-animation's schema/animation.fbs. Don't change it by hand.
+
+use crate::read::Reader;
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct GradientType(pub i8);
+
+impl GradientType {
+    pub const Linear: GradientType = GradientType(0);
+    pub const Radial: GradientType = GradientType(1);
+}
+
+impl std::fmt::Debug for GradientType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            0 => f.write_str("Linear"),
+            1 => f.write_str("Radial"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct LineCap(pub i8);
+
+impl LineCap {
+    pub const Butt: LineCap = LineCap(0);
+    pub const Round: LineCap = LineCap(1);
+    pub const Square: LineCap = LineCap(2);
+}
+
+impl std::fmt::Debug for LineCap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            0 => f.write_str("Butt"),
+            1 => f.write_str("Round"),
+            2 => f.write_str("Square"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct LineJoin(pub i8);
+
+impl LineJoin {
+    pub const Miter: LineJoin = LineJoin(0);
+    pub const Round: LineJoin = LineJoin(1);
+    pub const Bevel: LineJoin = LineJoin(2);
+}
+
+impl std::fmt::Debug for LineJoin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            0 => f.write_str("Miter"),
+            1 => f.write_str("Round"),
+            2 => f.write_str("Bevel"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct TrimMode(pub i8);
+
+impl TrimMode {
+    pub const Simultaneously: TrimMode = TrimMode(1);
+    pub const Individually: TrimMode = TrimMode(2);
+}
+
+impl std::fmt::Debug for TrimMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            1 => f.write_str("Simultaneously"),
+            2 => f.write_str("Individually"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct BlendMode(pub i8);
+
+impl BlendMode {
+    pub const Normal: BlendMode = BlendMode(0);
+    pub const Multiply: BlendMode = BlendMode(1);
+    pub const Screen: BlendMode = BlendMode(2);
+    pub const Overlay: BlendMode = BlendMode(3);
+    pub const Darken: BlendMode = BlendMode(4);
+    pub const Lighten: BlendMode = BlendMode(5);
+    pub const ColorDodge: BlendMode = BlendMode(6);
+    pub const ColorBurn: BlendMode = BlendMode(7);
+    pub const HardLight: BlendMode = BlendMode(8);
+    pub const SoftLight: BlendMode = BlendMode(9);
+    pub const Difference: BlendMode = BlendMode(10);
+    pub const Exclusion: BlendMode = BlendMode(11);
+    pub const Hue: BlendMode = BlendMode(12);
+    pub const Saturation: BlendMode = BlendMode(13);
+    pub const Color: BlendMode = BlendMode(14);
+    pub const Luminosity: BlendMode = BlendMode(15);
+}
+
+impl std::fmt::Debug for BlendMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            0 => f.write_str("Normal"),
+            1 => f.write_str("Multiply"),
+            2 => f.write_str("Screen"),
+            3 => f.write_str("Overlay"),
+            4 => f.write_str("Darken"),
+            5 => f.write_str("Lighten"),
+            6 => f.write_str("ColorDodge"),
+            7 => f.write_str("ColorBurn"),
+            8 => f.write_str("HardLight"),
+            9 => f.write_str("SoftLight"),
+            10 => f.write_str("Difference"),
+            11 => f.write_str("Exclusion"),
+            12 => f.write_str("Hue"),
+            13 => f.write_str("Saturation"),
+            14 => f.write_str("Color"),
+            15 => f.write_str("Luminosity"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct MatteType(pub i8);
+
+impl MatteType {
+    pub const None: MatteType = MatteType(0);
+    pub const Alpha: MatteType = MatteType(1);
+    pub const InvertedAlpha: MatteType = MatteType(2);
+    pub const Luma: MatteType = MatteType(3);
+    pub const InvertedLuma: MatteType = MatteType(4);
+}
+
+impl std::fmt::Debug for MatteType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            0 => f.write_str("None"),
+            1 => f.write_str("Alpha"),
+            2 => f.write_str("InvertedAlpha"),
+            3 => f.write_str("Luma"),
+            4 => f.write_str("InvertedLuma"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct MaskMode(pub i8);
+
+impl MaskMode {
+    pub const Add: MaskMode = MaskMode(0);
+    pub const Subtract: MaskMode = MaskMode(1);
+    pub const Intersect: MaskMode = MaskMode(2);
+    pub const Difference: MaskMode = MaskMode(3);
+    pub const None: MaskMode = MaskMode(4);
+}
+
+impl std::fmt::Debug for MaskMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            0 => f.write_str("Add"),
+            1 => f.write_str("Subtract"),
+            2 => f.write_str("Intersect"),
+            3 => f.write_str("Difference"),
+            4 => f.write_str("None"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct FillRule(pub i8);
+
+impl FillRule {
+    pub const NonZero: FillRule = FillRule(0);
+    pub const EvenOdd: FillRule = FillRule(1);
+}
+
+impl std::fmt::Debug for FillRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            0 => f.write_str("NonZero"),
+            1 => f.write_str("EvenOdd"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct PolystarType(pub i8);
+
+impl PolystarType {
+    pub const Star: PolystarType = PolystarType(1);
+    pub const Polygon: PolystarType = PolystarType(2);
+}
+
+impl std::fmt::Debug for PolystarType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            1 => f.write_str("Star"),
+            2 => f.write_str("Polygon"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct RepeaterComposite(pub i8);
+
+impl RepeaterComposite {
+    pub const Above: RepeaterComposite = RepeaterComposite(1);
+    pub const Below: RepeaterComposite = RepeaterComposite(2);
+}
+
+impl std::fmt::Debug for RepeaterComposite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            1 => f.write_str("Above"),
+            2 => f.write_str("Below"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct PathDirection(pub i8);
+
+impl PathDirection {
+    pub const Clockwise: PathDirection = PathDirection(1);
+    pub const CounterClockwise: PathDirection = PathDirection(3);
+}
+
+impl std::fmt::Debug for PathDirection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            1 => f.write_str("Clockwise"),
+            3 => f.write_str("CounterClockwise"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct TextJustify(pub i8);
+
+impl TextJustify {
+    pub const Left: TextJustify = TextJustify(0);
+    pub const Right: TextJustify = TextJustify(1);
+    pub const Center: TextJustify = TextJustify(2);
+}
+
+impl std::fmt::Debug for TextJustify {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            0 => f.write_str("Left"),
+            1 => f.write_str("Right"),
+            2 => f.write_str("Center"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct RangeUnits(pub i8);
+
+impl RangeUnits {
+    pub const Percent: RangeUnits = RangeUnits(1);
+    pub const Index: RangeUnits = RangeUnits(2);
+}
+
+impl std::fmt::Debug for RangeUnits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            1 => f.write_str("Percent"),
+            2 => f.write_str("Index"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct RangeBasedOn(pub i8);
+
+impl RangeBasedOn {
+    pub const Characters: RangeBasedOn = RangeBasedOn(1);
+    pub const CharactersNoSpaces: RangeBasedOn = RangeBasedOn(2);
+    pub const Words: RangeBasedOn = RangeBasedOn(3);
+    pub const Lines: RangeBasedOn = RangeBasedOn(4);
+}
+
+impl std::fmt::Debug for RangeBasedOn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            1 => f.write_str("Characters"),
+            2 => f.write_str("CharactersNoSpaces"),
+            3 => f.write_str("Words"),
+            4 => f.write_str("Lines"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct RangeShape(pub i8);
+
+impl RangeShape {
+    pub const Square: RangeShape = RangeShape(1);
+    pub const RampUp: RangeShape = RangeShape(2);
+    pub const RampDown: RangeShape = RangeShape(3);
+    pub const Triangle: RangeShape = RangeShape(4);
+    pub const Round: RangeShape = RangeShape(5);
+    pub const Smooth: RangeShape = RangeShape(6);
+}
+
+impl std::fmt::Debug for RangeShape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            1 => f.write_str("Square"),
+            2 => f.write_str("RampUp"),
+            3 => f.write_str("RampDown"),
+            4 => f.write_str("Triangle"),
+            5 => f.write_str("Round"),
+            6 => f.write_str("Smooth"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct EffectKind(pub i8);
+
+impl EffectKind {
+    pub const Slider: EffectKind = EffectKind(0);
+    pub const Angle: EffectKind = EffectKind(1);
+    pub const Color: EffectKind = EffectKind(2);
+    pub const Point: EffectKind = EffectKind(3);
+    pub const Checkbox: EffectKind = EffectKind(4);
+    pub const Dropdown: EffectKind = EffectKind(7);
+    pub const Layer: EffectKind = EffectKind(10);
+}
+
+impl std::fmt::Debug for EffectKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            0 => f.write_str("Slider"),
+            1 => f.write_str("Angle"),
+            2 => f.write_str("Color"),
+            3 => f.write_str("Point"),
+            4 => f.write_str("Checkbox"),
+            7 => f.write_str("Dropdown"),
+            10 => f.write_str("Layer"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct ExpressionLanguage(pub i8);
+
+impl ExpressionLanguage {
+    pub const JavaScript: ExpressionLanguage = ExpressionLanguage(0);
+}
+
+impl std::fmt::Debug for ExpressionLanguage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            0 => f.write_str("JavaScript"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Feature(pub u8);
+
+impl Feature {
+    pub const Expressions: Feature = Feature(1);
+    pub const Text: Feature = Feature(2);
+    pub const Effects: Feature = Feature(3);
+    pub const Shaping: Feature = Feature(4);
+    pub const Slots: Feature = Feature(5);
+    pub const ThreeD: Feature = Feature(6);
+    pub const Filters: Feature = Feature(7);
+}
+
+impl std::fmt::Debug for Feature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            1 => f.write_str("Expressions"),
+            2 => f.write_str("Text"),
+            3 => f.write_str("Effects"),
+            4 => f.write_str("Shaping"),
+            5 => f.write_str("Slots"),
+            6 => f.write_str("ThreeD"),
+            7 => f.write_str("Filters"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct ZigZagPoint(pub i8);
+
+impl ZigZagPoint {
+    pub const Corner: ZigZagPoint = ZigZagPoint(1);
+    pub const Smooth: ZigZagPoint = ZigZagPoint(2);
+}
+
+impl std::fmt::Debug for ZigZagPoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            1 => f.write_str("Corner"),
+            2 => f.write_str("Smooth"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct MergeMode(pub i8);
+
+impl MergeMode {
+    pub const Merge: MergeMode = MergeMode(1);
+    pub const Add: MergeMode = MergeMode(2);
+    pub const Subtract: MergeMode = MergeMode(3);
+    pub const Intersect: MergeMode = MergeMode(4);
+    pub const Exclude: MergeMode = MergeMode(5);
+}
+
+impl std::fmt::Debug for MergeMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            1 => f.write_str("Merge"),
+            2 => f.write_str("Add"),
+            3 => f.write_str("Subtract"),
+            4 => f.write_str("Intersect"),
+            5 => f.write_str("Exclude"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct DashKind(pub i8);
+
+impl DashKind {
+    pub const Dash: DashKind = DashKind(0);
+    pub const Gap: DashKind = DashKind(1);
+    pub const Offset: DashKind = DashKind(2);
+}
+
+impl std::fmt::Debug for DashKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            0 => f.write_str("Dash"),
+            1 => f.write_str("Gap"),
+            2 => f.write_str("Offset"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RgbaT {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+fn rgba(r: &mut Reader, at: usize) -> RgbaT {
+    RgbaT {
+        r: r.f32_at(at + 0),
+        g: r.f32_at(at + 4),
+        b: r.f32_at(at + 8),
+        a: r.f32_at(at + 12),
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BezierHandleT {
+    pub out_x: f32,
+    pub out_y: f32,
+    pub in_x: f32,
+    pub in_y: f32,
+}
+
+fn bezier_handle(r: &mut Reader, at: usize) -> BezierHandleT {
+    BezierHandleT {
+        out_x: r.f32_at(at + 0),
+        out_y: r.f32_at(at + 4),
+        in_x: r.f32_at(at + 8),
+        in_y: r.f32_at(at + 12),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScalarKeyframeT {
+    pub time: f32,
+    pub value: f32,
+    pub easing: Option<BezierHandleT>,
+    pub hold: bool,
+}
+
+impl Default for ScalarKeyframeT {
+    fn default() -> Self {
+        ScalarKeyframeT {
+            time: 0.0,
+            value: 0.0,
+            easing: None,
+            hold: false,
+        }
+    }
+}
+
+pub fn scalar_keyframe(r: &mut Reader, t: usize) -> ScalarKeyframeT {
+    if !r.enter() {
+        return ScalarKeyframeT::default();
+    }
+    let made = ScalarKeyframeT {
+        time: r.f32(t, 0, 0.0),
+        value: r.f32(t, 1, 0.0),
+        easing: r.field(t, 2, 16).map(|at| bezier_handle(r, at)),
+        hold: r.bool(t, 3, false),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VectorKeyframeT {
+    pub time: f32,
+    pub x: f32,
+    pub y: f32,
+    pub easing: Option<BezierHandleT>,
+    pub hold: bool,
+    pub easing_y: Option<BezierHandleT>,
+    pub spatial: bool,
+    pub out_tangent_x: f32,
+    pub out_tangent_y: f32,
+    pub in_tangent_x: f32,
+    pub in_tangent_y: f32,
+}
+
+impl Default for VectorKeyframeT {
+    fn default() -> Self {
+        VectorKeyframeT {
+            time: 0.0,
+            x: 0.0,
+            y: 0.0,
+            easing: None,
+            hold: false,
+            easing_y: None,
+            spatial: false,
+            out_tangent_x: 0.0,
+            out_tangent_y: 0.0,
+            in_tangent_x: 0.0,
+            in_tangent_y: 0.0,
+        }
+    }
+}
+
+pub fn vector_keyframe(r: &mut Reader, t: usize) -> VectorKeyframeT {
+    if !r.enter() {
+        return VectorKeyframeT::default();
+    }
+    let made = VectorKeyframeT {
+        time: r.f32(t, 0, 0.0),
+        x: r.f32(t, 1, 0.0),
+        y: r.f32(t, 2, 0.0),
+        easing: r.field(t, 3, 16).map(|at| bezier_handle(r, at)),
+        hold: r.bool(t, 4, false),
+        easing_y: r.field(t, 5, 16).map(|at| bezier_handle(r, at)),
+        spatial: r.bool(t, 6, false),
+        out_tangent_x: r.f32(t, 7, 0.0),
+        out_tangent_y: r.f32(t, 8, 0.0),
+        in_tangent_x: r.f32(t, 9, 0.0),
+        in_tangent_y: r.f32(t, 10, 0.0),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PathKeyframeT {
+    pub time: f32,
+    pub vertices: Option<Vec<f32>>,
+    pub closed: bool,
+    pub easing: Option<BezierHandleT>,
+    pub hold: bool,
+    pub packed: Option<Vec<i16>>,
+    pub origin_x: i32,
+    pub origin_y: i32,
+}
+
+impl Default for PathKeyframeT {
+    fn default() -> Self {
+        PathKeyframeT {
+            time: 0.0,
+            vertices: None,
+            closed: false,
+            easing: None,
+            hold: false,
+            packed: None,
+            origin_x: 0,
+            origin_y: 0,
+        }
+    }
+}
+
+pub fn path_keyframe(r: &mut Reader, t: usize) -> PathKeyframeT {
+    if !r.enter() {
+        return PathKeyframeT::default();
+    }
+    let made = PathKeyframeT {
+        time: r.f32(t, 0, 0.0),
+        vertices: r.f32s(t, 1),
+        closed: r.bool(t, 2, false),
+        easing: r.field(t, 3, 16).map(|at| bezier_handle(r, at)),
+        hold: r.bool(t, 4, false),
+        packed: r.i16s(t, 5),
+        origin_x: r.i32(t, 6, 0),
+        origin_y: r.i32(t, 7, 0),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorKeyframeT {
+    pub time: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+    pub easing: Option<BezierHandleT>,
+    pub hold: bool,
+}
+
+impl Default for ColorKeyframeT {
+    fn default() -> Self {
+        ColorKeyframeT {
+            time: 0.0,
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+            easing: None,
+            hold: false,
+        }
+    }
+}
+
+pub fn color_keyframe(r: &mut Reader, t: usize) -> ColorKeyframeT {
+    if !r.enter() {
+        return ColorKeyframeT::default();
+    }
+    let made = ColorKeyframeT {
+        time: r.f32(t, 0, 0.0),
+        r: r.f32(t, 1, 0.0),
+        g: r.f32(t, 2, 0.0),
+        b: r.f32(t, 3, 0.0),
+        a: r.f32(t, 4, 0.0),
+        easing: r.field(t, 5, 16).map(|at| bezier_handle(r, at)),
+        hold: r.bool(t, 6, false),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ColorStopT {
+    pub position: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+}
+
+fn color_stop(r: &mut Reader, at: usize) -> ColorStopT {
+    ColorStopT {
+        position: r.f32_at(at + 0),
+        r: r.f32_at(at + 4),
+        g: r.f32_at(at + 8),
+        b: r.f32_at(at + 12),
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AlphaStopT {
+    pub position: f32,
+    pub alpha: f32,
+}
+
+fn alpha_stop(r: &mut Reader, at: usize) -> AlphaStopT {
+    AlphaStopT {
+        position: r.f32_at(at + 0),
+        alpha: r.f32_at(at + 4),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GradientStopsT {
+    pub colors: Option<Vec<ColorStopT>>,
+    pub alphas: Option<Vec<AlphaStopT>>,
+}
+
+impl Default for GradientStopsT {
+    fn default() -> Self {
+        GradientStopsT {
+            colors: None,
+            alphas: None,
+        }
+    }
+}
+
+pub fn gradient_stops(r: &mut Reader, t: usize) -> GradientStopsT {
+    if !r.enter() {
+        return GradientStopsT::default();
+    }
+    let made = GradientStopsT {
+        colors: r.structs(t, 0, 16, color_stop),
+        alphas: r.structs(t, 1, 8, alpha_stop),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GradientKeyframeT {
+    pub time: f32,
+    pub stops: Option<Box<GradientStopsT>>,
+    pub easing: Option<BezierHandleT>,
+    pub hold: bool,
+}
+
+impl Default for GradientKeyframeT {
+    fn default() -> Self {
+        GradientKeyframeT {
+            time: 0.0,
+            stops: None,
+            easing: None,
+            hold: false,
+        }
+    }
+}
+
+pub fn gradient_keyframe(r: &mut Reader, t: usize) -> GradientKeyframeT {
+    if !r.enter() {
+        return GradientKeyframeT::default();
+    }
+    let made = GradientKeyframeT {
+        time: r.f32(t, 0, 0.0),
+        stops: r.table(t, 1).map(|at| Box::new(gradient_stops(r, at))),
+        easing: r.field(t, 2, 16).map(|at| bezier_handle(r, at)),
+        hold: r.bool(t, 3, false),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StaticScalarT {
+    pub value: f32,
+}
+
+impl Default for StaticScalarT {
+    fn default() -> Self {
+        StaticScalarT {
+            value: 0.0,
+        }
+    }
+}
+
+pub fn static_scalar(r: &mut Reader, t: usize) -> StaticScalarT {
+    if !r.enter() {
+        return StaticScalarT::default();
+    }
+    let made = StaticScalarT {
+        value: r.f32(t, 0, 0.0),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimatedScalarT {
+    pub keyframes: Option<Vec<ScalarKeyframeT>>,
+}
+
+impl Default for AnimatedScalarT {
+    fn default() -> Self {
+        AnimatedScalarT {
+            keyframes: None,
+        }
+    }
+}
+
+pub fn animated_scalar(r: &mut Reader, t: usize) -> AnimatedScalarT {
+    if !r.enter() {
+        return AnimatedScalarT::default();
+    }
+    let made = AnimatedScalarT {
+        keyframes: r.tables(t, 0, scalar_keyframe),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScalarValueT {
+    NONE,
+    StaticScalar(Box<StaticScalarT>),
+    AnimatedScalar(Box<AnimatedScalarT>),
+}
+
+fn scalar_value(r: &mut Reader, t: usize, slot: u16) -> ScalarValueT {
+    let kind = r.u8(t, slot, 0);
+    if kind == 0 {
+        return ScalarValueT::NONE;
+    }
+    let Some(at) = r.table(t, slot + 1) else { return ScalarValueT::NONE };
+    match kind {
+        1 => ScalarValueT::StaticScalar(Box::new(static_scalar(r, at))),
+        2 => ScalarValueT::AnimatedScalar(Box::new(animated_scalar(r, at))),
+        _ => ScalarValueT::NONE,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StaticVectorT {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Default for StaticVectorT {
+    fn default() -> Self {
+        StaticVectorT {
+            x: 0.0,
+            y: 0.0,
+        }
+    }
+}
+
+pub fn static_vector(r: &mut Reader, t: usize) -> StaticVectorT {
+    if !r.enter() {
+        return StaticVectorT::default();
+    }
+    let made = StaticVectorT {
+        x: r.f32(t, 0, 0.0),
+        y: r.f32(t, 1, 0.0),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimatedVectorT {
+    pub keyframes: Option<Vec<VectorKeyframeT>>,
+}
+
+impl Default for AnimatedVectorT {
+    fn default() -> Self {
+        AnimatedVectorT {
+            keyframes: None,
+        }
+    }
+}
+
+pub fn animated_vector(r: &mut Reader, t: usize) -> AnimatedVectorT {
+    if !r.enter() {
+        return AnimatedVectorT::default();
+    }
+    let made = AnimatedVectorT {
+        keyframes: r.tables(t, 0, vector_keyframe),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum VectorValueT {
+    NONE,
+    StaticVector(Box<StaticVectorT>),
+    AnimatedVector(Box<AnimatedVectorT>),
+}
+
+fn vector_value(r: &mut Reader, t: usize, slot: u16) -> VectorValueT {
+    let kind = r.u8(t, slot, 0);
+    if kind == 0 {
+        return VectorValueT::NONE;
+    }
+    let Some(at) = r.table(t, slot + 1) else { return VectorValueT::NONE };
+    match kind {
+        1 => VectorValueT::StaticVector(Box::new(static_vector(r, at))),
+        2 => VectorValueT::AnimatedVector(Box::new(animated_vector(r, at))),
+        _ => VectorValueT::NONE,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StaticPathT {
+    pub vertices: Option<Vec<f32>>,
+    pub closed: bool,
+    pub packed: Option<Vec<i16>>,
+    pub origin_x: i32,
+    pub origin_y: i32,
+}
+
+impl Default for StaticPathT {
+    fn default() -> Self {
+        StaticPathT {
+            vertices: None,
+            closed: false,
+            packed: None,
+            origin_x: 0,
+            origin_y: 0,
+        }
+    }
+}
+
+pub fn static_path(r: &mut Reader, t: usize) -> StaticPathT {
+    if !r.enter() {
+        return StaticPathT::default();
+    }
+    let made = StaticPathT {
+        vertices: r.f32s(t, 0),
+        closed: r.bool(t, 1, false),
+        packed: r.i16s(t, 2),
+        origin_x: r.i32(t, 3, 0),
+        origin_y: r.i32(t, 4, 0),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimatedPathT {
+    pub keyframes: Option<Vec<PathKeyframeT>>,
+}
+
+impl Default for AnimatedPathT {
+    fn default() -> Self {
+        AnimatedPathT {
+            keyframes: None,
+        }
+    }
+}
+
+pub fn animated_path(r: &mut Reader, t: usize) -> AnimatedPathT {
+    if !r.enter() {
+        return AnimatedPathT::default();
+    }
+    let made = AnimatedPathT {
+        keyframes: r.tables(t, 0, path_keyframe),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PathValueT {
+    NONE,
+    StaticPath(Box<StaticPathT>),
+    AnimatedPath(Box<AnimatedPathT>),
+}
+
+fn path_value(r: &mut Reader, t: usize, slot: u16) -> PathValueT {
+    let kind = r.u8(t, slot, 0);
+    if kind == 0 {
+        return PathValueT::NONE;
+    }
+    let Some(at) = r.table(t, slot + 1) else { return PathValueT::NONE };
+    match kind {
+        1 => PathValueT::StaticPath(Box::new(static_path(r, at))),
+        2 => PathValueT::AnimatedPath(Box::new(animated_path(r, at))),
+        _ => PathValueT::NONE,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StaticColorT {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+impl Default for StaticColorT {
+    fn default() -> Self {
+        StaticColorT {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        }
+    }
+}
+
+pub fn static_color(r: &mut Reader, t: usize) -> StaticColorT {
+    if !r.enter() {
+        return StaticColorT::default();
+    }
+    let made = StaticColorT {
+        r: r.f32(t, 0, 0.0),
+        g: r.f32(t, 1, 0.0),
+        b: r.f32(t, 2, 0.0),
+        a: r.f32(t, 3, 0.0),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimatedColorT {
+    pub keyframes: Option<Vec<ColorKeyframeT>>,
+}
+
+impl Default for AnimatedColorT {
+    fn default() -> Self {
+        AnimatedColorT {
+            keyframes: None,
+        }
+    }
+}
+
+pub fn animated_color(r: &mut Reader, t: usize) -> AnimatedColorT {
+    if !r.enter() {
+        return AnimatedColorT::default();
+    }
+    let made = AnimatedColorT {
+        keyframes: r.tables(t, 0, color_keyframe),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ColorValueT {
+    NONE,
+    StaticColor(Box<StaticColorT>),
+    AnimatedColor(Box<AnimatedColorT>),
+}
+
+fn color_value(r: &mut Reader, t: usize, slot: u16) -> ColorValueT {
+    let kind = r.u8(t, slot, 0);
+    if kind == 0 {
+        return ColorValueT::NONE;
+    }
+    let Some(at) = r.table(t, slot + 1) else { return ColorValueT::NONE };
+    match kind {
+        1 => ColorValueT::StaticColor(Box::new(static_color(r, at))),
+        2 => ColorValueT::AnimatedColor(Box::new(animated_color(r, at))),
+        _ => ColorValueT::NONE,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransformT {
+    pub anchor: VectorValueT,
+    pub position: VectorValueT,
+    pub scale: VectorValueT,
+    pub rotation: ScalarValueT,
+    pub opacity: ScalarValueT,
+    pub skew: ScalarValueT,
+    pub skew_axis: ScalarValueT,
+    pub split_position: bool,
+    pub position_x: ScalarValueT,
+    pub position_y: ScalarValueT,
+    pub position_z: ScalarValueT,
+    pub anchor_z: ScalarValueT,
+    pub scale_z: ScalarValueT,
+    pub rotation_x: ScalarValueT,
+    pub rotation_y: ScalarValueT,
+    pub orientation_x: ScalarValueT,
+    pub orientation_y: ScalarValueT,
+    pub orientation_z: ScalarValueT,
+}
+
+impl Default for TransformT {
+    fn default() -> Self {
+        TransformT {
+            anchor: VectorValueT::NONE,
+            position: VectorValueT::NONE,
+            scale: VectorValueT::NONE,
+            rotation: ScalarValueT::NONE,
+            opacity: ScalarValueT::NONE,
+            skew: ScalarValueT::NONE,
+            skew_axis: ScalarValueT::NONE,
+            split_position: false,
+            position_x: ScalarValueT::NONE,
+            position_y: ScalarValueT::NONE,
+            position_z: ScalarValueT::NONE,
+            anchor_z: ScalarValueT::NONE,
+            scale_z: ScalarValueT::NONE,
+            rotation_x: ScalarValueT::NONE,
+            rotation_y: ScalarValueT::NONE,
+            orientation_x: ScalarValueT::NONE,
+            orientation_y: ScalarValueT::NONE,
+            orientation_z: ScalarValueT::NONE,
+        }
+    }
+}
+
+pub fn transform(r: &mut Reader, t: usize) -> TransformT {
+    if !r.enter() {
+        return TransformT::default();
+    }
+    let made = TransformT {
+        anchor: vector_value(r, t, 0),
+        position: vector_value(r, t, 2),
+        scale: vector_value(r, t, 4),
+        rotation: scalar_value(r, t, 6),
+        opacity: scalar_value(r, t, 8),
+        skew: scalar_value(r, t, 10),
+        skew_axis: scalar_value(r, t, 12),
+        split_position: r.bool(t, 14, false),
+        position_x: scalar_value(r, t, 15),
+        position_y: scalar_value(r, t, 17),
+        position_z: scalar_value(r, t, 19),
+        anchor_z: scalar_value(r, t, 21),
+        scale_z: scalar_value(r, t, 23),
+        rotation_x: scalar_value(r, t, 25),
+        rotation_y: scalar_value(r, t, 27),
+        orientation_x: scalar_value(r, t, 29),
+        orientation_y: scalar_value(r, t, 31),
+        orientation_z: scalar_value(r, t, 33),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RectShapeT {
+    pub position: VectorValueT,
+    pub size: VectorValueT,
+    pub roundness: ScalarValueT,
+    pub direction: PathDirection,
+}
+
+impl Default for RectShapeT {
+    fn default() -> Self {
+        RectShapeT {
+            position: VectorValueT::NONE,
+            size: VectorValueT::NONE,
+            roundness: ScalarValueT::NONE,
+            direction: PathDirection(1),
+        }
+    }
+}
+
+pub fn rect_shape(r: &mut Reader, t: usize) -> RectShapeT {
+    if !r.enter() {
+        return RectShapeT::default();
+    }
+    let made = RectShapeT {
+        position: vector_value(r, t, 0),
+        size: vector_value(r, t, 2),
+        roundness: scalar_value(r, t, 4),
+        direction: PathDirection(r.i8(t, 6, 1)),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EllipseShapeT {
+    pub position: VectorValueT,
+    pub size: VectorValueT,
+    pub direction: PathDirection,
+}
+
+impl Default for EllipseShapeT {
+    fn default() -> Self {
+        EllipseShapeT {
+            position: VectorValueT::NONE,
+            size: VectorValueT::NONE,
+            direction: PathDirection(1),
+        }
+    }
+}
+
+pub fn ellipse_shape(r: &mut Reader, t: usize) -> EllipseShapeT {
+    if !r.enter() {
+        return EllipseShapeT::default();
+    }
+    let made = EllipseShapeT {
+        position: vector_value(r, t, 0),
+        size: vector_value(r, t, 2),
+        direction: PathDirection(r.i8(t, 4, 1)),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PathShapeT {
+    pub path: PathValueT,
+}
+
+impl Default for PathShapeT {
+    fn default() -> Self {
+        PathShapeT {
+            path: PathValueT::NONE,
+        }
+    }
+}
+
+pub fn path_shape(r: &mut Reader, t: usize) -> PathShapeT {
+    if !r.enter() {
+        return PathShapeT::default();
+    }
+    let made = PathShapeT {
+        path: path_value(r, t, 0),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FillShapeT {
+    pub color: ColorValueT,
+    pub opacity: ScalarValueT,
+    pub rule: FillRule,
+}
+
+impl Default for FillShapeT {
+    fn default() -> Self {
+        FillShapeT {
+            color: ColorValueT::NONE,
+            opacity: ScalarValueT::NONE,
+            rule: FillRule(0),
+        }
+    }
+}
+
+pub fn fill_shape(r: &mut Reader, t: usize) -> FillShapeT {
+    if !r.enter() {
+        return FillShapeT::default();
+    }
+    let made = FillShapeT {
+        color: color_value(r, t, 0),
+        opacity: scalar_value(r, t, 2),
+        rule: FillRule(r.i8(t, 4, 0)),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrokeShapeT {
+    pub color: ColorValueT,
+    pub opacity: ScalarValueT,
+    pub width: ScalarValueT,
+    pub line_cap: LineCap,
+    pub line_join: LineJoin,
+    pub miter_limit: f32,
+    pub dashes: Option<Vec<DashT>>,
+}
+
+impl Default for StrokeShapeT {
+    fn default() -> Self {
+        StrokeShapeT {
+            color: ColorValueT::NONE,
+            opacity: ScalarValueT::NONE,
+            width: ScalarValueT::NONE,
+            line_cap: LineCap(0),
+            line_join: LineJoin(0),
+            miter_limit: 4.0,
+            dashes: None,
+        }
+    }
+}
+
+pub fn stroke_shape(r: &mut Reader, t: usize) -> StrokeShapeT {
+    if !r.enter() {
+        return StrokeShapeT::default();
+    }
+    let made = StrokeShapeT {
+        color: color_value(r, t, 0),
+        opacity: scalar_value(r, t, 2),
+        width: scalar_value(r, t, 4),
+        line_cap: LineCap(r.i8(t, 6, 0)),
+        line_join: LineJoin(r.i8(t, 7, 0)),
+        miter_limit: r.f32(t, 8, 4.0),
+        dashes: r.tables(t, 9, dash),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DashT {
+    pub kind: DashKind,
+    pub value: ScalarValueT,
+}
+
+impl Default for DashT {
+    fn default() -> Self {
+        DashT {
+            kind: DashKind(0),
+            value: ScalarValueT::NONE,
+        }
+    }
+}
+
+pub fn dash(r: &mut Reader, t: usize) -> DashT {
+    if !r.enter() {
+        return DashT::default();
+    }
+    let made = DashT {
+        kind: DashKind(r.i8(t, 0, 0)),
+        value: scalar_value(r, t, 1),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GradientFillShapeT {
+    pub gradient_type: GradientType,
+    pub start_point: VectorValueT,
+    pub end_point: VectorValueT,
+    pub stops: Option<Box<GradientStopsT>>,
+    pub stops_keyframes: Option<Vec<GradientKeyframeT>>,
+    pub opacity: ScalarValueT,
+    pub rule: FillRule,
+    pub highlight_length: ScalarValueT,
+    pub highlight_angle: ScalarValueT,
+}
+
+impl Default for GradientFillShapeT {
+    fn default() -> Self {
+        GradientFillShapeT {
+            gradient_type: GradientType(0),
+            start_point: VectorValueT::NONE,
+            end_point: VectorValueT::NONE,
+            stops: None,
+            stops_keyframes: None,
+            opacity: ScalarValueT::NONE,
+            rule: FillRule(0),
+            highlight_length: ScalarValueT::NONE,
+            highlight_angle: ScalarValueT::NONE,
+        }
+    }
+}
+
+pub fn gradient_fill_shape(r: &mut Reader, t: usize) -> GradientFillShapeT {
+    if !r.enter() {
+        return GradientFillShapeT::default();
+    }
+    let made = GradientFillShapeT {
+        gradient_type: GradientType(r.i8(t, 0, 0)),
+        start_point: vector_value(r, t, 1),
+        end_point: vector_value(r, t, 3),
+        stops: r.table(t, 5).map(|at| Box::new(gradient_stops(r, at))),
+        stops_keyframes: r.tables(t, 6, gradient_keyframe),
+        opacity: scalar_value(r, t, 7),
+        rule: FillRule(r.i8(t, 9, 0)),
+        highlight_length: scalar_value(r, t, 10),
+        highlight_angle: scalar_value(r, t, 12),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GradientStrokeShapeT {
+    pub gradient_type: GradientType,
+    pub start_point: VectorValueT,
+    pub end_point: VectorValueT,
+    pub stops: Option<Box<GradientStopsT>>,
+    pub stops_keyframes: Option<Vec<GradientKeyframeT>>,
+    pub opacity: ScalarValueT,
+    pub width: ScalarValueT,
+    pub line_cap: LineCap,
+    pub line_join: LineJoin,
+    pub miter_limit: f32,
+    pub highlight_length: ScalarValueT,
+    pub highlight_angle: ScalarValueT,
+    pub dashes: Option<Vec<DashT>>,
+}
+
+impl Default for GradientStrokeShapeT {
+    fn default() -> Self {
+        GradientStrokeShapeT {
+            gradient_type: GradientType(0),
+            start_point: VectorValueT::NONE,
+            end_point: VectorValueT::NONE,
+            stops: None,
+            stops_keyframes: None,
+            opacity: ScalarValueT::NONE,
+            width: ScalarValueT::NONE,
+            line_cap: LineCap(0),
+            line_join: LineJoin(0),
+            miter_limit: 4.0,
+            highlight_length: ScalarValueT::NONE,
+            highlight_angle: ScalarValueT::NONE,
+            dashes: None,
+        }
+    }
+}
+
+pub fn gradient_stroke_shape(r: &mut Reader, t: usize) -> GradientStrokeShapeT {
+    if !r.enter() {
+        return GradientStrokeShapeT::default();
+    }
+    let made = GradientStrokeShapeT {
+        gradient_type: GradientType(r.i8(t, 0, 0)),
+        start_point: vector_value(r, t, 1),
+        end_point: vector_value(r, t, 3),
+        stops: r.table(t, 5).map(|at| Box::new(gradient_stops(r, at))),
+        stops_keyframes: r.tables(t, 6, gradient_keyframe),
+        opacity: scalar_value(r, t, 7),
+        width: scalar_value(r, t, 9),
+        line_cap: LineCap(r.i8(t, 11, 0)),
+        line_join: LineJoin(r.i8(t, 12, 0)),
+        miter_limit: r.f32(t, 13, 4.0),
+        highlight_length: scalar_value(r, t, 14),
+        highlight_angle: scalar_value(r, t, 16),
+        dashes: r.tables(t, 18, dash),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrimShapeT {
+    pub start: ScalarValueT,
+    pub end: ScalarValueT,
+    pub offset: ScalarValueT,
+    pub mode: TrimMode,
+}
+
+impl Default for TrimShapeT {
+    fn default() -> Self {
+        TrimShapeT {
+            start: ScalarValueT::NONE,
+            end: ScalarValueT::NONE,
+            offset: ScalarValueT::NONE,
+            mode: TrimMode(1),
+        }
+    }
+}
+
+pub fn trim_shape(r: &mut Reader, t: usize) -> TrimShapeT {
+    if !r.enter() {
+        return TrimShapeT::default();
+    }
+    let made = TrimShapeT {
+        start: scalar_value(r, t, 0),
+        end: scalar_value(r, t, 2),
+        offset: scalar_value(r, t, 4),
+        mode: TrimMode(r.i8(t, 6, 1)),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransformShapeT {
+    pub transform: Option<Box<TransformT>>,
+}
+
+impl Default for TransformShapeT {
+    fn default() -> Self {
+        TransformShapeT {
+            transform: None,
+        }
+    }
+}
+
+pub fn transform_shape(r: &mut Reader, t: usize) -> TransformShapeT {
+    if !r.enter() {
+        return TransformShapeT::default();
+    }
+    let made = TransformShapeT {
+        transform: r.table(t, 0).map(|at| Box::new(transform(r, at))),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PolystarShapeT {
+    pub star_type: PolystarType,
+    pub position: VectorValueT,
+    pub points: ScalarValueT,
+    pub rotation: ScalarValueT,
+    pub outer_radius: ScalarValueT,
+    pub outer_roundness: ScalarValueT,
+    pub inner_radius: ScalarValueT,
+    pub inner_roundness: ScalarValueT,
+    pub direction: PathDirection,
+}
+
+impl Default for PolystarShapeT {
+    fn default() -> Self {
+        PolystarShapeT {
+            star_type: PolystarType(1),
+            position: VectorValueT::NONE,
+            points: ScalarValueT::NONE,
+            rotation: ScalarValueT::NONE,
+            outer_radius: ScalarValueT::NONE,
+            outer_roundness: ScalarValueT::NONE,
+            inner_radius: ScalarValueT::NONE,
+            inner_roundness: ScalarValueT::NONE,
+            direction: PathDirection(1),
+        }
+    }
+}
+
+pub fn polystar_shape(r: &mut Reader, t: usize) -> PolystarShapeT {
+    if !r.enter() {
+        return PolystarShapeT::default();
+    }
+    let made = PolystarShapeT {
+        star_type: PolystarType(r.i8(t, 0, 1)),
+        position: vector_value(r, t, 1),
+        points: scalar_value(r, t, 3),
+        rotation: scalar_value(r, t, 5),
+        outer_radius: scalar_value(r, t, 7),
+        outer_roundness: scalar_value(r, t, 9),
+        inner_radius: scalar_value(r, t, 11),
+        inner_roundness: scalar_value(r, t, 13),
+        direction: PathDirection(r.i8(t, 15, 1)),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoundedCornersShapeT {
+    pub radius: ScalarValueT,
+}
+
+impl Default for RoundedCornersShapeT {
+    fn default() -> Self {
+        RoundedCornersShapeT {
+            radius: ScalarValueT::NONE,
+        }
+    }
+}
+
+pub fn rounded_corners_shape(r: &mut Reader, t: usize) -> RoundedCornersShapeT {
+    if !r.enter() {
+        return RoundedCornersShapeT::default();
+    }
+    let made = RoundedCornersShapeT {
+        radius: scalar_value(r, t, 0),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RepeaterShapeT {
+    pub copies: ScalarValueT,
+    pub offset: ScalarValueT,
+    pub composite: RepeaterComposite,
+    pub transform: Option<Box<TransformT>>,
+    pub start_opacity: ScalarValueT,
+    pub end_opacity: ScalarValueT,
+}
+
+impl Default for RepeaterShapeT {
+    fn default() -> Self {
+        RepeaterShapeT {
+            copies: ScalarValueT::NONE,
+            offset: ScalarValueT::NONE,
+            composite: RepeaterComposite(1),
+            transform: None,
+            start_opacity: ScalarValueT::NONE,
+            end_opacity: ScalarValueT::NONE,
+        }
+    }
+}
+
+pub fn repeater_shape(r: &mut Reader, t: usize) -> RepeaterShapeT {
+    if !r.enter() {
+        return RepeaterShapeT::default();
+    }
+    let made = RepeaterShapeT {
+        copies: scalar_value(r, t, 0),
+        offset: scalar_value(r, t, 2),
+        composite: RepeaterComposite(r.i8(t, 4, 1)),
+        transform: r.table(t, 5).map(|at| Box::new(transform(r, at))),
+        start_opacity: scalar_value(r, t, 6),
+        end_opacity: scalar_value(r, t, 8),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ZigZagShapeT {
+    pub size: ScalarValueT,
+    pub ridges: ScalarValueT,
+    pub point: ZigZagPoint,
+}
+
+impl Default for ZigZagShapeT {
+    fn default() -> Self {
+        ZigZagShapeT {
+            size: ScalarValueT::NONE,
+            ridges: ScalarValueT::NONE,
+            point: ZigZagPoint(1),
+        }
+    }
+}
+
+pub fn zig_zag_shape(r: &mut Reader, t: usize) -> ZigZagShapeT {
+    if !r.enter() {
+        return ZigZagShapeT::default();
+    }
+    let made = ZigZagShapeT {
+        size: scalar_value(r, t, 0),
+        ridges: scalar_value(r, t, 2),
+        point: ZigZagPoint(r.i8(t, 4, 1)),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OffsetPathShapeT {
+    pub amount: ScalarValueT,
+    pub join: LineJoin,
+    pub miter_limit: ScalarValueT,
+}
+
+impl Default for OffsetPathShapeT {
+    fn default() -> Self {
+        OffsetPathShapeT {
+            amount: ScalarValueT::NONE,
+            join: LineJoin(0),
+            miter_limit: ScalarValueT::NONE,
+        }
+    }
+}
+
+pub fn offset_path_shape(r: &mut Reader, t: usize) -> OffsetPathShapeT {
+    if !r.enter() {
+        return OffsetPathShapeT::default();
+    }
+    let made = OffsetPathShapeT {
+        amount: scalar_value(r, t, 0),
+        join: LineJoin(r.i8(t, 2, 0)),
+        miter_limit: scalar_value(r, t, 3),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PuckerBloatShapeT {
+    pub amount: ScalarValueT,
+}
+
+impl Default for PuckerBloatShapeT {
+    fn default() -> Self {
+        PuckerBloatShapeT {
+            amount: ScalarValueT::NONE,
+        }
+    }
+}
+
+pub fn pucker_bloat_shape(r: &mut Reader, t: usize) -> PuckerBloatShapeT {
+    if !r.enter() {
+        return PuckerBloatShapeT::default();
+    }
+    let made = PuckerBloatShapeT {
+        amount: scalar_value(r, t, 0),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TwistShapeT {
+    pub angle: ScalarValueT,
+    pub center: VectorValueT,
+}
+
+impl Default for TwistShapeT {
+    fn default() -> Self {
+        TwistShapeT {
+            angle: ScalarValueT::NONE,
+            center: VectorValueT::NONE,
+        }
+    }
+}
+
+pub fn twist_shape(r: &mut Reader, t: usize) -> TwistShapeT {
+    if !r.enter() {
+        return TwistShapeT::default();
+    }
+    let made = TwistShapeT {
+        angle: scalar_value(r, t, 0),
+        center: vector_value(r, t, 2),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergePathsShapeT {
+    pub mode: MergeMode,
+}
+
+impl Default for MergePathsShapeT {
+    fn default() -> Self {
+        MergePathsShapeT {
+            mode: MergeMode(1),
+        }
+    }
+}
+
+pub fn merge_paths_shape(r: &mut Reader, t: usize) -> MergePathsShapeT {
+    if !r.enter() {
+        return MergePathsShapeT::default();
+    }
+    let made = MergePathsShapeT {
+        mode: MergeMode(r.i8(t, 0, 1)),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupShapeT {
+    pub shapes: Option<Vec<ShapeT>>,
+    pub transform: Option<Box<TransformT>>,
+}
+
+impl Default for GroupShapeT {
+    fn default() -> Self {
+        GroupShapeT {
+            shapes: None,
+            transform: None,
+        }
+    }
+}
+
+pub fn group_shape(r: &mut Reader, t: usize) -> GroupShapeT {
+    if !r.enter() {
+        return GroupShapeT::default();
+    }
+    let made = GroupShapeT {
+        shapes: r.tables(t, 0, shape),
+        transform: r.table(t, 1).map(|at| Box::new(transform(r, at))),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShapeItemT {
+    NONE,
+    GroupShape(Box<GroupShapeT>),
+    RectShape(Box<RectShapeT>),
+    EllipseShape(Box<EllipseShapeT>),
+    PathShape(Box<PathShapeT>),
+    FillShape(Box<FillShapeT>),
+    StrokeShape(Box<StrokeShapeT>),
+    GradientFillShape(Box<GradientFillShapeT>),
+    GradientStrokeShape(Box<GradientStrokeShapeT>),
+    TrimShape(Box<TrimShapeT>),
+    TransformShape(Box<TransformShapeT>),
+    PolystarShape(Box<PolystarShapeT>),
+    RoundedCornersShape(Box<RoundedCornersShapeT>),
+    RepeaterShape(Box<RepeaterShapeT>),
+    ZigZagShape(Box<ZigZagShapeT>),
+    OffsetPathShape(Box<OffsetPathShapeT>),
+    PuckerBloatShape(Box<PuckerBloatShapeT>),
+    TwistShape(Box<TwistShapeT>),
+    MergePathsShape(Box<MergePathsShapeT>),
+}
+
+fn shape_item(r: &mut Reader, t: usize, slot: u16) -> ShapeItemT {
+    let kind = r.u8(t, slot, 0);
+    if kind == 0 {
+        return ShapeItemT::NONE;
+    }
+    let Some(at) = r.table(t, slot + 1) else { return ShapeItemT::NONE };
+    match kind {
+        1 => ShapeItemT::GroupShape(Box::new(group_shape(r, at))),
+        2 => ShapeItemT::RectShape(Box::new(rect_shape(r, at))),
+        3 => ShapeItemT::EllipseShape(Box::new(ellipse_shape(r, at))),
+        4 => ShapeItemT::PathShape(Box::new(path_shape(r, at))),
+        5 => ShapeItemT::FillShape(Box::new(fill_shape(r, at))),
+        6 => ShapeItemT::StrokeShape(Box::new(stroke_shape(r, at))),
+        7 => ShapeItemT::GradientFillShape(Box::new(gradient_fill_shape(r, at))),
+        8 => ShapeItemT::GradientStrokeShape(Box::new(gradient_stroke_shape(r, at))),
+        9 => ShapeItemT::TrimShape(Box::new(trim_shape(r, at))),
+        10 => ShapeItemT::TransformShape(Box::new(transform_shape(r, at))),
+        11 => ShapeItemT::PolystarShape(Box::new(polystar_shape(r, at))),
+        12 => ShapeItemT::RoundedCornersShape(Box::new(rounded_corners_shape(r, at))),
+        13 => ShapeItemT::RepeaterShape(Box::new(repeater_shape(r, at))),
+        14 => ShapeItemT::ZigZagShape(Box::new(zig_zag_shape(r, at))),
+        15 => ShapeItemT::OffsetPathShape(Box::new(offset_path_shape(r, at))),
+        16 => ShapeItemT::PuckerBloatShape(Box::new(pucker_bloat_shape(r, at))),
+        17 => ShapeItemT::TwistShape(Box::new(twist_shape(r, at))),
+        18 => ShapeItemT::MergePathsShape(Box::new(merge_paths_shape(r, at))),
+        _ => ShapeItemT::NONE,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShapeT {
+    pub item: ShapeItemT,
+    pub uid: u32,
+    pub name: Option<String>,
+    pub hidden: bool,
+}
+
+impl Default for ShapeT {
+    fn default() -> Self {
+        ShapeT {
+            item: ShapeItemT::NONE,
+            uid: 0,
+            name: None,
+            hidden: false,
+        }
+    }
+}
+
+pub fn shape(r: &mut Reader, t: usize) -> ShapeT {
+    if !r.enter() {
+        return ShapeT::default();
+    }
+    let made = ShapeT {
+        item: shape_item(r, t, 0),
+        uid: r.u32(t, 2, 0),
+        name: r.text(t, 3),
+        hidden: r.bool(t, 4, false),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaskT {
+    pub uid: u32,
+    pub path: PathValueT,
+    pub opacity: ScalarValueT,
+    pub mode: MaskMode,
+    pub inverted: bool,
+    pub expansion: ScalarValueT,
+    pub name: Option<String>,
+    pub feather: VectorValueT,
+}
+
+impl Default for MaskT {
+    fn default() -> Self {
+        MaskT {
+            uid: 0,
+            path: PathValueT::NONE,
+            opacity: ScalarValueT::NONE,
+            mode: MaskMode(0),
+            inverted: false,
+            expansion: ScalarValueT::NONE,
+            name: None,
+            feather: VectorValueT::NONE,
+        }
+    }
+}
+
+pub fn mask(r: &mut Reader, t: usize) -> MaskT {
+    if !r.enter() {
+        return MaskT::default();
+    }
+    let made = MaskT {
+        uid: r.u32(t, 0, 0),
+        path: path_value(r, t, 1),
+        opacity: scalar_value(r, t, 3),
+        mode: MaskMode(r.i8(t, 5, 0)),
+        inverted: r.bool(t, 6, false),
+        expansion: scalar_value(r, t, 7),
+        name: r.text(t, 9),
+        feather: vector_value(r, t, 10),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct BlurDimensions(pub i8);
+
+impl BlurDimensions {
+    pub const Both: BlurDimensions = BlurDimensions(1);
+    pub const Horizontal: BlurDimensions = BlurDimensions(2);
+    pub const Vertical: BlurDimensions = BlurDimensions(3);
+}
+
+impl std::fmt::Debug for BlurDimensions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            1 => f.write_str("Both"),
+            2 => f.write_str("Horizontal"),
+            3 => f.write_str("Vertical"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GaussianBlurFilterT {
+    pub blurriness: ScalarValueT,
+    pub dimensions: BlurDimensions,
+}
+
+impl Default for GaussianBlurFilterT {
+    fn default() -> Self {
+        GaussianBlurFilterT {
+            blurriness: ScalarValueT::NONE,
+            dimensions: BlurDimensions(1),
+        }
+    }
+}
+
+pub fn gaussian_blur_filter(r: &mut Reader, t: usize) -> GaussianBlurFilterT {
+    if !r.enter() {
+        return GaussianBlurFilterT::default();
+    }
+    let made = GaussianBlurFilterT {
+        blurriness: scalar_value(r, t, 0),
+        dimensions: BlurDimensions(r.i8(t, 2, 1)),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DropShadowFilterT {
+    pub color: ColorValueT,
+    pub opacity: ScalarValueT,
+    pub direction: ScalarValueT,
+    pub distance: ScalarValueT,
+    pub softness: ScalarValueT,
+}
+
+impl Default for DropShadowFilterT {
+    fn default() -> Self {
+        DropShadowFilterT {
+            color: ColorValueT::NONE,
+            opacity: ScalarValueT::NONE,
+            direction: ScalarValueT::NONE,
+            distance: ScalarValueT::NONE,
+            softness: ScalarValueT::NONE,
+        }
+    }
+}
+
+pub fn drop_shadow_filter(r: &mut Reader, t: usize) -> DropShadowFilterT {
+    if !r.enter() {
+        return DropShadowFilterT::default();
+    }
+    let made = DropShadowFilterT {
+        color: color_value(r, t, 0),
+        opacity: scalar_value(r, t, 2),
+        direction: scalar_value(r, t, 4),
+        distance: scalar_value(r, t, 6),
+        softness: scalar_value(r, t, 8),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FilterItemT {
+    NONE,
+    GaussianBlurFilter(Box<GaussianBlurFilterT>),
+    DropShadowFilter(Box<DropShadowFilterT>),
+}
+
+fn filter_item(r: &mut Reader, t: usize, slot: u16) -> FilterItemT {
+    let kind = r.u8(t, slot, 0);
+    if kind == 0 {
+        return FilterItemT::NONE;
+    }
+    let Some(at) = r.table(t, slot + 1) else { return FilterItemT::NONE };
+    match kind {
+        1 => FilterItemT::GaussianBlurFilter(Box::new(gaussian_blur_filter(r, at))),
+        2 => FilterItemT::DropShadowFilter(Box::new(drop_shadow_filter(r, at))),
+        _ => FilterItemT::NONE,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FilterT {
+    pub item: FilterItemT,
+    pub hidden: bool,
+}
+
+impl Default for FilterT {
+    fn default() -> Self {
+        FilterT {
+            item: FilterItemT::NONE,
+            hidden: false,
+        }
+    }
+}
+
+pub fn filter(r: &mut Reader, t: usize) -> FilterT {
+    if !r.enter() {
+        return FilterT::default();
+    }
+    let made = FilterT {
+        item: filter_item(r, t, 0),
+        hidden: r.bool(t, 2, false),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShapeLayerT {
+    pub shapes: Option<Vec<ShapeT>>,
+}
+
+impl Default for ShapeLayerT {
+    fn default() -> Self {
+        ShapeLayerT {
+            shapes: None,
+        }
+    }
+}
+
+pub fn shape_layer(r: &mut Reader, t: usize) -> ShapeLayerT {
+    if !r.enter() {
+        return ShapeLayerT::default();
+    }
+    let made = ShapeLayerT {
+        shapes: r.tables(t, 0, shape),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SolidLayerT {
+    pub width: i32,
+    pub height: i32,
+    pub color: Option<RgbaT>,
+}
+
+impl Default for SolidLayerT {
+    fn default() -> Self {
+        SolidLayerT {
+            width: 0,
+            height: 0,
+            color: None,
+        }
+    }
+}
+
+pub fn solid_layer(r: &mut Reader, t: usize) -> SolidLayerT {
+    if !r.enter() {
+        return SolidLayerT::default();
+    }
+    let made = SolidLayerT {
+        width: r.i32(t, 0, 0),
+        height: r.i32(t, 1, 0),
+        color: r.field(t, 2, 16).map(|at| rgba(r, at)),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageLayerT {
+    pub image: i32,
+}
+
+impl Default for ImageLayerT {
+    fn default() -> Self {
+        ImageLayerT {
+            image: -1,
+        }
+    }
+}
+
+pub fn image_layer(r: &mut Reader, t: usize) -> ImageLayerT {
+    if !r.enter() {
+        return ImageLayerT::default();
+    }
+    let made = ImageLayerT {
+        image: r.i32(t, 0, -1),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrecompLayerT {
+    pub precomp: i32,
+    pub time_remap: ScalarValueT,
+    pub clip_width: f32,
+    pub clip_height: f32,
+}
+
+impl Default for PrecompLayerT {
+    fn default() -> Self {
+        PrecompLayerT {
+            precomp: -1,
+            time_remap: ScalarValueT::NONE,
+            clip_width: 0.0,
+            clip_height: 0.0,
+        }
+    }
+}
+
+pub fn precomp_layer(r: &mut Reader, t: usize) -> PrecompLayerT {
+    if !r.enter() {
+        return PrecompLayerT::default();
+    }
+    let made = PrecompLayerT {
+        precomp: r.i32(t, 0, -1),
+        time_remap: scalar_value(r, t, 1),
+        clip_width: r.f32(t, 3, 0.0),
+        clip_height: r.f32(t, 4, 0.0),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextLayerT {
+    pub documents: Option<Vec<TextDocumentT>>,
+    pub animators: Option<Vec<TextAnimatorT>>,
+    pub path: Option<Box<TextPathT>>,
+}
+
+impl Default for TextLayerT {
+    fn default() -> Self {
+        TextLayerT {
+            documents: None,
+            animators: None,
+            path: None,
+        }
+    }
+}
+
+pub fn text_layer(r: &mut Reader, t: usize) -> TextLayerT {
+    if !r.enter() {
+        return TextLayerT::default();
+    }
+    let made = TextLayerT {
+        documents: r.tables(t, 0, text_document),
+        animators: r.tables(t, 1, text_animator),
+        path: r.table(t, 2).map(|at| Box::new(text_path(r, at))),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextPathT {
+    pub mask: i32,
+    pub first_margin: ScalarValueT,
+    pub last_margin: ScalarValueT,
+    pub reverse: bool,
+    pub perpendicular: bool,
+    pub force_alignment: bool,
+}
+
+impl Default for TextPathT {
+    fn default() -> Self {
+        TextPathT {
+            mask: 0,
+            first_margin: ScalarValueT::NONE,
+            last_margin: ScalarValueT::NONE,
+            reverse: false,
+            perpendicular: true,
+            force_alignment: false,
+        }
+    }
+}
+
+pub fn text_path(r: &mut Reader, t: usize) -> TextPathT {
+    if !r.enter() {
+        return TextPathT::default();
+    }
+    let made = TextPathT {
+        mask: r.i32(t, 0, 0),
+        first_margin: scalar_value(r, t, 1),
+        last_margin: scalar_value(r, t, 3),
+        reverse: r.bool(t, 5, false),
+        perpendicular: r.bool(t, 6, true),
+        force_alignment: r.bool(t, 7, false),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NullLayerT {
+}
+
+impl Default for NullLayerT {
+    fn default() -> Self {
+        NullLayerT {
+        }
+    }
+}
+
+pub fn null_layer(r: &mut Reader, _t: usize) -> NullLayerT {
+    if !r.enter() {
+        return NullLayerT::default();
+    }
+    let made = NullLayerT {
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct SlotKind(pub i8);
+
+impl SlotKind {
+    pub const Element: SlotKind = SlotKind(0);
+    pub const Gpu: SlotKind = SlotKind(1);
+}
+
+impl std::fmt::Debug for SlotKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            0 => f.write_str("Element"),
+            1 => f.write_str("Gpu"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SlotLayerT {
+    pub width: f32,
+    pub height: f32,
+    pub kind: SlotKind,
+}
+
+impl Default for SlotLayerT {
+    fn default() -> Self {
+        SlotLayerT {
+            width: 0.0,
+            height: 0.0,
+            kind: SlotKind(0),
+        }
+    }
+}
+
+pub fn slot_layer(r: &mut Reader, t: usize) -> SlotLayerT {
+    if !r.enter() {
+        return SlotLayerT::default();
+    }
+    let made = SlotLayerT {
+        width: r.f32(t, 0, 0.0),
+        height: r.f32(t, 1, 0.0),
+        kind: SlotKind(r.i8(t, 2, 0)),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CameraLayerT {
+    pub zoom: ScalarValueT,
+    pub look_at: VectorValueT,
+    pub look_at_z: ScalarValueT,
+}
+
+impl Default for CameraLayerT {
+    fn default() -> Self {
+        CameraLayerT {
+            zoom: ScalarValueT::NONE,
+            look_at: VectorValueT::NONE,
+            look_at_z: ScalarValueT::NONE,
+        }
+    }
+}
+
+pub fn camera_layer(r: &mut Reader, t: usize) -> CameraLayerT {
+    if !r.enter() {
+        return CameraLayerT::default();
+    }
+    let made = CameraLayerT {
+        zoom: scalar_value(r, t, 0),
+        look_at: vector_value(r, t, 2),
+        look_at_z: scalar_value(r, t, 4),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioLayerT {
+    pub audio: i32,
+    pub volume: ScalarValueT,
+}
+
+impl Default for AudioLayerT {
+    fn default() -> Self {
+        AudioLayerT {
+            audio: -1,
+            volume: ScalarValueT::NONE,
+        }
+    }
+}
+
+pub fn audio_layer(r: &mut Reader, t: usize) -> AudioLayerT {
+    if !r.enter() {
+        return AudioLayerT::default();
+    }
+    let made = AudioLayerT {
+        audio: r.i32(t, 0, -1),
+        volume: scalar_value(r, t, 1),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum LayerContentT {
+    NONE,
+    ShapeLayer(Box<ShapeLayerT>),
+    SolidLayer(Box<SolidLayerT>),
+    ImageLayer(Box<ImageLayerT>),
+    PrecompLayer(Box<PrecompLayerT>),
+    TextLayer(Box<TextLayerT>),
+    NullLayer(Box<NullLayerT>),
+    SlotLayer(Box<SlotLayerT>),
+    CameraLayer(Box<CameraLayerT>),
+    AudioLayer(Box<AudioLayerT>),
+}
+
+fn layer_content(r: &mut Reader, t: usize, slot: u16) -> LayerContentT {
+    let kind = r.u8(t, slot, 0);
+    if kind == 0 {
+        return LayerContentT::NONE;
+    }
+    let Some(at) = r.table(t, slot + 1) else { return LayerContentT::NONE };
+    match kind {
+        1 => LayerContentT::ShapeLayer(Box::new(shape_layer(r, at))),
+        2 => LayerContentT::SolidLayer(Box::new(solid_layer(r, at))),
+        3 => LayerContentT::ImageLayer(Box::new(image_layer(r, at))),
+        4 => LayerContentT::PrecompLayer(Box::new(precomp_layer(r, at))),
+        5 => LayerContentT::TextLayer(Box::new(text_layer(r, at))),
+        6 => LayerContentT::NullLayer(Box::new(null_layer(r, at))),
+        7 => LayerContentT::SlotLayer(Box::new(slot_layer(r, at))),
+        8 => LayerContentT::CameraLayer(Box::new(camera_layer(r, at))),
+        9 => LayerContentT::AudioLayer(Box::new(audio_layer(r, at))),
+        _ => LayerContentT::NONE,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerT {
+    pub content: LayerContentT,
+    pub index: i32,
+    pub uid: u32,
+    pub name: Option<String>,
+    pub parent_index: i32,
+    pub in_point: f32,
+    pub out_point: f32,
+    pub start_time: f32,
+    pub transform: Option<Box<TransformT>>,
+    pub blend_mode: BlendMode,
+    pub matte_type: MatteType,
+    pub masks: Option<Vec<MaskT>>,
+    pub time_stretch: f32,
+    pub hidden: bool,
+    pub is_matte_source: bool,
+    pub matte_parent: i32,
+    pub auto_orient: bool,
+    pub id: Option<String>,
+    pub effects: Option<Vec<EffectT>>,
+    pub expressions: Option<Vec<ExpressionT>>,
+    pub three_d: bool,
+    pub cache: bool,
+    pub filters: Option<Vec<FilterT>>,
+}
+
+impl Default for LayerT {
+    fn default() -> Self {
+        LayerT {
+            content: LayerContentT::NONE,
+            index: 0,
+            uid: 0,
+            name: None,
+            parent_index: -1,
+            in_point: 0.0,
+            out_point: 0.0,
+            start_time: 0.0,
+            transform: None,
+            blend_mode: BlendMode(0),
+            matte_type: MatteType(0),
+            masks: None,
+            time_stretch: 1.0,
+            hidden: false,
+            is_matte_source: false,
+            matte_parent: -1,
+            auto_orient: false,
+            id: None,
+            effects: None,
+            expressions: None,
+            three_d: false,
+            cache: false,
+            filters: None,
+        }
+    }
+}
+
+pub fn layer(r: &mut Reader, t: usize) -> LayerT {
+    if !r.enter() {
+        return LayerT::default();
+    }
+    let made = LayerT {
+        content: layer_content(r, t, 0),
+        index: r.i32(t, 2, 0),
+        uid: r.u32(t, 3, 0),
+        name: r.text(t, 4),
+        parent_index: r.i32(t, 5, -1),
+        in_point: r.f32(t, 6, 0.0),
+        out_point: r.f32(t, 7, 0.0),
+        start_time: r.f32(t, 8, 0.0),
+        transform: r.table(t, 9).map(|at| Box::new(transform(r, at))),
+        blend_mode: BlendMode(r.i8(t, 10, 0)),
+        matte_type: MatteType(r.i8(t, 11, 0)),
+        masks: r.tables(t, 12, mask),
+        time_stretch: r.f32(t, 13, 1.0),
+        hidden: r.bool(t, 14, false),
+        is_matte_source: r.bool(t, 15, false),
+        matte_parent: r.i32(t, 16, -1),
+        auto_orient: r.bool(t, 17, false),
+        id: r.text(t, 18),
+        effects: r.tables(t, 19, effect),
+        expressions: r.tables(t, 20, expression),
+        three_d: r.bool(t, 21, false),
+        cache: r.bool(t, 22, false),
+        filters: r.tables(t, 23, filter),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextDocumentT {
+    pub time: f32,
+    pub text: Option<String>,
+    pub font: Option<String>,
+    pub size: f32,
+    pub justify: TextJustify,
+    pub tracking: f32,
+    pub line_height: f32,
+    pub baseline_shift: f32,
+    pub fill: Option<RgbaT>,
+    pub stroke: Option<RgbaT>,
+    pub stroke_width: f32,
+    pub stroke_over_fill: bool,
+    pub box_size: Option<Vec<f32>>,
+    pub box_position: Option<Vec<f32>>,
+}
+
+impl Default for TextDocumentT {
+    fn default() -> Self {
+        TextDocumentT {
+            time: 0.0,
+            text: None,
+            font: None,
+            size: 0.0,
+            justify: TextJustify(0),
+            tracking: 0.0,
+            line_height: 0.0,
+            baseline_shift: 0.0,
+            fill: None,
+            stroke: None,
+            stroke_width: 0.0,
+            stroke_over_fill: false,
+            box_size: None,
+            box_position: None,
+        }
+    }
+}
+
+pub fn text_document(r: &mut Reader, t: usize) -> TextDocumentT {
+    if !r.enter() {
+        return TextDocumentT::default();
+    }
+    let made = TextDocumentT {
+        time: r.f32(t, 0, 0.0),
+        text: r.text(t, 1),
+        font: r.text(t, 2),
+        size: r.f32(t, 3, 0.0),
+        justify: TextJustify(r.i8(t, 4, 0)),
+        tracking: r.f32(t, 5, 0.0),
+        line_height: r.f32(t, 6, 0.0),
+        baseline_shift: r.f32(t, 7, 0.0),
+        fill: r.field(t, 8, 16).map(|at| rgba(r, at)),
+        stroke: r.field(t, 9, 16).map(|at| rgba(r, at)),
+        stroke_width: r.f32(t, 10, 0.0),
+        stroke_over_fill: r.bool(t, 11, false),
+        box_size: r.f32s(t, 12),
+        box_position: r.f32s(t, 13),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextAnimatorT {
+    pub units: RangeUnits,
+    pub based_on: RangeBasedOn,
+    pub shape: RangeShape,
+    pub range_start: ScalarValueT,
+    pub range_end: ScalarValueT,
+    pub range_offset: ScalarValueT,
+    pub amount: ScalarValueT,
+    pub ease_high: ScalarValueT,
+    pub ease_low: ScalarValueT,
+    pub randomize: bool,
+    pub transform: Option<Box<TransformT>>,
+    pub fill_color: ColorValueT,
+    pub stroke_color: ColorValueT,
+    pub stroke_width: ScalarValueT,
+    pub tracking: ScalarValueT,
+    pub smoothness: ScalarValueT,
+}
+
+impl Default for TextAnimatorT {
+    fn default() -> Self {
+        TextAnimatorT {
+            units: RangeUnits(1),
+            based_on: RangeBasedOn(1),
+            shape: RangeShape(1),
+            range_start: ScalarValueT::NONE,
+            range_end: ScalarValueT::NONE,
+            range_offset: ScalarValueT::NONE,
+            amount: ScalarValueT::NONE,
+            ease_high: ScalarValueT::NONE,
+            ease_low: ScalarValueT::NONE,
+            randomize: false,
+            transform: None,
+            fill_color: ColorValueT::NONE,
+            stroke_color: ColorValueT::NONE,
+            stroke_width: ScalarValueT::NONE,
+            tracking: ScalarValueT::NONE,
+            smoothness: ScalarValueT::NONE,
+        }
+    }
+}
+
+pub fn text_animator(r: &mut Reader, t: usize) -> TextAnimatorT {
+    if !r.enter() {
+        return TextAnimatorT::default();
+    }
+    let made = TextAnimatorT {
+        units: RangeUnits(r.i8(t, 0, 1)),
+        based_on: RangeBasedOn(r.i8(t, 1, 1)),
+        shape: RangeShape(r.i8(t, 2, 1)),
+        range_start: scalar_value(r, t, 3),
+        range_end: scalar_value(r, t, 5),
+        range_offset: scalar_value(r, t, 7),
+        amount: scalar_value(r, t, 9),
+        ease_high: scalar_value(r, t, 11),
+        ease_low: scalar_value(r, t, 13),
+        randomize: r.bool(t, 15, false),
+        transform: r.table(t, 16).map(|at| Box::new(transform(r, at))),
+        fill_color: color_value(r, t, 17),
+        stroke_color: color_value(r, t, 19),
+        stroke_width: scalar_value(r, t, 21),
+        tracking: scalar_value(r, t, 23),
+        smoothness: scalar_value(r, t, 25),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct FontFormat(pub i8);
+
+impl FontFormat {
+    pub const Ttf: FontFormat = FontFormat(0);
+    pub const Otf: FontFormat = FontFormat(1);
+    pub const Woff: FontFormat = FontFormat(2);
+    pub const Woff2: FontFormat = FontFormat(3);
+}
+
+impl std::fmt::Debug for FontFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            0 => f.write_str("Ttf"),
+            1 => f.write_str("Otf"),
+            2 => f.write_str("Woff"),
+            3 => f.write_str("Woff2"),
+            other => write!(f, "<UNKNOWN {other:?}>"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontT {
+    pub name: Option<String>,
+    pub family: Option<String>,
+    pub style: Option<String>,
+    pub ascent: f32,
+    pub data: Option<Vec<u8>>,
+    pub format: FontFormat,
+}
+
+impl Default for FontT {
+    fn default() -> Self {
+        FontT {
+            name: None,
+            family: None,
+            style: None,
+            ascent: 0.0,
+            data: None,
+            format: FontFormat(0),
+        }
+    }
+}
+
+pub fn font(r: &mut Reader, t: usize) -> FontT {
+    if !r.enter() {
+        return FontT::default();
+    }
+    let made = FontT {
+        name: r.text(t, 0),
+        family: r.text(t, 1),
+        style: r.text(t, 2),
+        ascent: r.f32(t, 3, 0.0),
+        data: r.u8s(t, 4),
+        format: FontFormat(r.i8(t, 5, 0)),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlyphT {
+    pub ch: Option<String>,
+    pub family: Option<String>,
+    pub style: Option<String>,
+    pub size: f32,
+    pub advance: f32,
+    pub paths: Option<Vec<StaticPathT>>,
+}
+
+impl Default for GlyphT {
+    fn default() -> Self {
+        GlyphT {
+            ch: None,
+            family: None,
+            style: None,
+            size: 100.0,
+            advance: 0.0,
+            paths: None,
+        }
+    }
+}
+
+pub fn glyph(r: &mut Reader, t: usize) -> GlyphT {
+    if !r.enter() {
+        return GlyphT::default();
+    }
+    let made = GlyphT {
+        ch: r.text(t, 0),
+        family: r.text(t, 1),
+        style: r.text(t, 2),
+        size: r.f32(t, 3, 100.0),
+        advance: r.f32(t, 4, 0.0),
+        paths: r.tables(t, 5, static_path),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectControlT {
+    pub name: Option<String>,
+    pub match_name: Option<String>,
+    pub kind: EffectKind,
+    pub scalar: ScalarValueT,
+    pub vector: VectorValueT,
+    pub color: ColorValueT,
+}
+
+impl Default for EffectControlT {
+    fn default() -> Self {
+        EffectControlT {
+            name: None,
+            match_name: None,
+            kind: EffectKind(0),
+            scalar: ScalarValueT::NONE,
+            vector: VectorValueT::NONE,
+            color: ColorValueT::NONE,
+        }
+    }
+}
+
+pub fn effect_control(r: &mut Reader, t: usize) -> EffectControlT {
+    if !r.enter() {
+        return EffectControlT::default();
+    }
+    let made = EffectControlT {
+        name: r.text(t, 0),
+        match_name: r.text(t, 1),
+        kind: EffectKind(r.i8(t, 2, 0)),
+        scalar: scalar_value(r, t, 3),
+        vector: vector_value(r, t, 5),
+        color: color_value(r, t, 7),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectT {
+    pub name: Option<String>,
+    pub match_name: Option<String>,
+    pub controls: Option<Vec<EffectControlT>>,
+}
+
+impl Default for EffectT {
+    fn default() -> Self {
+        EffectT {
+            name: None,
+            match_name: None,
+            controls: None,
+        }
+    }
+}
+
+pub fn effect(r: &mut Reader, t: usize) -> EffectT {
+    if !r.enter() {
+        return EffectT::default();
+    }
+    let made = EffectT {
+        name: r.text(t, 0),
+        match_name: r.text(t, 1),
+        controls: r.tables(t, 2, effect_control),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExpressionT {
+    pub path: Option<String>,
+    pub source: Option<String>,
+    pub language: ExpressionLanguage,
+}
+
+impl Default for ExpressionT {
+    fn default() -> Self {
+        ExpressionT {
+            path: None,
+            source: None,
+            language: ExpressionLanguage(0),
+        }
+    }
+}
+
+pub fn expression(r: &mut Reader, t: usize) -> ExpressionT {
+    if !r.enter() {
+        return ExpressionT::default();
+    }
+    let made = ExpressionT {
+        path: r.text(t, 0),
+        source: r.text(t, 1),
+        language: ExpressionLanguage(r.i8(t, 2, 0)),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrecompT {
+    pub id: Option<String>,
+    pub layers: Option<Vec<LayerT>>,
+}
+
+impl Default for PrecompT {
+    fn default() -> Self {
+        PrecompT {
+            id: None,
+            layers: None,
+        }
+    }
+}
+
+pub fn precomp(r: &mut Reader, t: usize) -> PrecompT {
+    if !r.enter() {
+        return PrecompT::default();
+    }
+    let made = PrecompT {
+        id: r.text(t, 0),
+        layers: r.tables(t, 1, layer),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageAssetT {
+    pub id: Option<String>,
+    pub width: f32,
+    pub height: f32,
+    pub mime: Option<String>,
+    pub data: Option<Vec<u8>>,
+    pub uri: Option<String>,
+}
+
+impl Default for ImageAssetT {
+    fn default() -> Self {
+        ImageAssetT {
+            id: None,
+            width: 0.0,
+            height: 0.0,
+            mime: None,
+            data: None,
+            uri: None,
+        }
+    }
+}
+
+pub fn image_asset(r: &mut Reader, t: usize) -> ImageAssetT {
+    if !r.enter() {
+        return ImageAssetT::default();
+    }
+    let made = ImageAssetT {
+        id: r.text(t, 0),
+        width: r.f32(t, 1, 0.0),
+        height: r.f32(t, 2, 0.0),
+        mime: r.text(t, 3),
+        data: r.u8s(t, 4),
+        uri: r.text(t, 5),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioAssetT {
+    pub id: Option<String>,
+    pub mime: Option<String>,
+    pub data: Option<Vec<u8>>,
+    pub uri: Option<String>,
+}
+
+impl Default for AudioAssetT {
+    fn default() -> Self {
+        AudioAssetT {
+            id: None,
+            mime: None,
+            data: None,
+            uri: None,
+        }
+    }
+}
+
+pub fn audio_asset(r: &mut Reader, t: usize) -> AudioAssetT {
+    if !r.enter() {
+        return AudioAssetT::default();
+    }
+    let made = AudioAssetT {
+        id: r.text(t, 0),
+        mime: r.text(t, 1),
+        data: r.u8s(t, 2),
+        uri: r.text(t, 3),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimationT {
+    pub version: Option<String>,
+    pub name: Option<String>,
+    pub width: f32,
+    pub height: f32,
+    pub frame_rate: f32,
+    pub in_point: f32,
+    pub out_point: f32,
+    pub layers: Option<Vec<LayerT>>,
+    pub precomps: Option<Vec<PrecompT>>,
+    pub images: Option<Vec<ImageAssetT>>,
+    pub fonts: Option<Vec<FontT>>,
+    pub glyphs: Option<Vec<GlyphT>>,
+    pub markers: Option<Vec<MarkerT>>,
+    pub format_version: u16,
+    pub required_features: Option<Vec<Feature>>,
+    pub expressions_baked: bool,
+    pub audio: Option<Vec<AudioAssetT>>,
+}
+
+impl Default for AnimationT {
+    fn default() -> Self {
+        AnimationT {
+            version: None,
+            name: None,
+            width: 0.0,
+            height: 0.0,
+            frame_rate: 0.0,
+            in_point: 0.0,
+            out_point: 0.0,
+            layers: None,
+            precomps: None,
+            images: None,
+            fonts: None,
+            glyphs: None,
+            markers: None,
+            format_version: 1,
+            required_features: None,
+            expressions_baked: false,
+            audio: None,
+        }
+    }
+}
+
+pub fn animation(r: &mut Reader, t: usize) -> AnimationT {
+    if !r.enter() {
+        return AnimationT::default();
+    }
+    let made = AnimationT {
+        version: r.text(t, 0),
+        name: r.text(t, 1),
+        width: r.f32(t, 2, 0.0),
+        height: r.f32(t, 3, 0.0),
+        frame_rate: r.f32(t, 4, 0.0),
+        in_point: r.f32(t, 5, 0.0),
+        out_point: r.f32(t, 6, 0.0),
+        layers: r.tables(t, 7, layer),
+        precomps: r.tables(t, 8, precomp),
+        images: r.tables(t, 9, image_asset),
+        fonts: r.tables(t, 10, font),
+        glyphs: r.tables(t, 11, glyph),
+        markers: r.tables(t, 12, marker),
+        format_version: r.u16(t, 13, 1),
+        required_features: r.u8s(t, 14).map(|all| all.into_iter().map(Feature).collect()),
+        expressions_baked: r.bool(t, 15, false),
+        audio: r.tables(t, 16, audio_asset),
+    };
+    r.leave();
+    made
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MarkerT {
+    pub name: Option<String>,
+    pub time: f32,
+    pub duration: f32,
+}
+
+impl Default for MarkerT {
+    fn default() -> Self {
+        MarkerT {
+            name: None,
+            time: 0.0,
+            duration: 0.0,
+        }
+    }
+}
+
+pub fn marker(r: &mut Reader, t: usize) -> MarkerT {
+    if !r.enter() {
+        return MarkerT::default();
+    }
+    let made = MarkerT {
+        name: r.text(t, 0),
+        time: r.f32(t, 1, 0.0),
+        duration: r.f32(t, 2, 0.0),
+    };
+    r.leave();
+    made
+}

@@ -1,0 +1,131 @@
+//! Reads the numbers in a file and follows its offsets. Everything the reader takes from a file goes
+//! through here, so this is what the proof is about: whatever the bytes are, no read is outside
+//! them, and every call ends.
+
+#![total]
+#![targets("x86_64-linux")]
+
+/// A value that a table may have.
+#[derive(Clone, Copy)]
+pub enum Field {
+    /// The table leaves it out, so it has its default.
+    Absent,
+    /// Where it starts.
+    At(usize),
+    /// The file points outside itself.
+    Damaged,
+}
+
+/// The items of a list, one after the other.
+#[derive(Clone, Copy)]
+pub struct List {
+    pub start: usize,
+    pub count: usize,
+}
+
+/// Whether `size` bytes from `at` on are in the file.
+pub fn fits(data: &[u8], at: usize, size: usize) -> bool
+    ensures { result ≡ true ↔ (at + size ≤ length data.now) }
+{
+    at <= data.len() && size <= data.len() - at
+}
+
+pub fn read_u8(data: &[u8], at: usize) -> Option<u8>
+    ensures { at < length data.now → result ≢ None }
+{
+    if at < data.len() { Some(data[at]) } else { None }
+}
+
+pub fn read_u16(data: &[u8], at: usize) -> Option<u16>
+    ensures { (it : _) → result ≡ Some it → at + 2 ≤ length data.now }
+    ensures { at + 2 ≤ length data.now → result ≢ None }
+{
+    if fits(data, at, 2) {
+        Some(data[at] as u16 | (data[at + 1] as u16) << 8)
+    } else {
+        None
+    }
+}
+
+pub fn read_u32(data: &[u8], at: usize) -> Option<u32>
+    ensures { (it : _) → result ≡ Some it → at + 4 ≤ length data.now }
+    ensures { at + 4 ≤ length data.now → result ≢ None }
+{
+    if fits(data, at, 4) {
+        Some(data[at] as u32 | (data[at + 1] as u32) << 8 | (data[at + 2] as u32) << 16 | (data[at + 3] as u32) << 24)
+    } else {
+        None
+    }
+}
+
+/// Where the offset at `at` leads. Offsets only go forward, so following them always ends.
+pub fn follow(data: &[u8], at: usize) -> Option<usize>
+    ensures { (it : _) → result ≡ Some it → (at < it) × (it ≤ length data.now) }
+{
+    match read_u32(data, at) {
+        Some(offset) => {
+            let offset = offset as usize;
+            if offset > 0 && fits(data, at, offset) { Some(at + offset) } else { None }
+        }
+        None => None,
+    }
+}
+
+/// Where a table's list of fields is. This offset can go either way.
+fn fields_of(data: &[u8], table: usize) -> Option<usize>
+    ensures { (it : _) → result ≡ Some it → it ≤ length data.now }
+{
+    match read_u32(data, table) {
+        Some(raw) => {
+            if raw < 0x8000_0000 {
+                let back = raw as usize;
+                if back <= table { Some(table - back) } else { None }
+            } else {
+                let forward = 0x1_0000_0000 - raw as usize;
+                if fits(data, table, forward) { Some(table + forward) } else { None }
+            }
+        }
+        None => None,
+    }
+}
+
+/// A table's field by its number, which has `size` bytes.
+pub fn field(data: &[u8], table: usize, number: u16, size: usize) -> Field
+    ensures { (it : _) → result ≡ types.At it → it + size ≤ length data.now }
+{
+    let Some(fields) = fields_of(data, table) else { return Field::Damaged };
+    let Some(length) = read_u16(data, fields) else { return Field::Damaged };
+    let place = 4 + 2 * (number as usize);
+    if place + 2 > length as usize {
+        return Field::Absent;
+    }
+    if !fits(data, fields, place) {
+        return Field::Damaged;
+    }
+    match read_u16(data, fields + place) {
+        Some(offset) => {
+            let offset = offset as usize;
+            if offset == 0 {
+                Field::Absent
+            } else if fits(data, table, offset) && fits(data, table + offset, size) {
+                Field::At(table + offset)
+            } else {
+                Field::Damaged
+            }
+        }
+        None => Field::Damaged,
+    }
+}
+
+/// The list at `at`, whose items have `size` bytes each.
+pub fn list(data: &[u8], at: usize, size: u16) -> Option<List>
+    ensures { (it : _) → result ≡ Some it → it.start + it.count * size ≤ length data.now }
+{
+    match read_u32(data, at) {
+        Some(count) => {
+            let count = count as usize;
+            if fits(data, at + 4, count * (size as usize)) { Some(List { start: at + 4, count }) } else { None }
+        }
+        None => None,
+    }
+}

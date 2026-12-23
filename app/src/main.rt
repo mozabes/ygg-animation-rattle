@@ -1,0 +1,30 @@
+//! Plays ygg-animation files.
+#![dialect(Rust)]
+
+mod affine;
+mod eval;
+mod format;
+mod geometry;
+mod properties;
+mod read;
+mod scene;
+mod space;
+mod space3;
+
+/// Room for a file, which JS fills in.
+#[unsafe(no_mangle)]
+pub extern "C" fn room(size: u32) -> *mut Vec<u8> { Box::into_raw(Box::new(vec![0u8; size as usize])) }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn room_at(room: *mut Vec<u8>) -> *const u8 { unsafe { (*room).as_ptr() } }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dump(room: *mut Vec<u8>) {
+    match read::decode(unsafe { &*room }) { Ok(it) => println!("{it:?}"), Err(e) => println!("{}", e.text()) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dump_scene(room: *mut Vec<u8>, frame: f64) {
+    match read::decode(unsafe { &*room }) {
+        Ok(it) => println!("{:?}", eval::evaluate(&eval::Frame::fitted(&it, it.width as u32, it.height as u32), frame)),
+        Err(e) => println!("{}", e.text()),
+    }
+}
+fn main() {}

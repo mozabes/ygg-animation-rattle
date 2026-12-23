@@ -1,0 +1,11 @@
+[package]
+name = "oracle"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+ygg-format = { path = "../../ygg-animation-rs/crates/ygg-format" }
+ygg-core = { path = "../../ygg-animation-rs/crates/ygg-core" }
+
+[workspace]
