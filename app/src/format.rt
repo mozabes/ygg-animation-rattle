@@ -1105,6 +1105,32 @@ impl Default for TransformT {
     }
 }
 
+impl TransformT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "anchor" => Some(&raw const self.anchor as usize),
+            "position" => Some(&raw const self.position as usize),
+            "scale" => Some(&raw const self.scale as usize),
+            "rotation" => Some(&raw const self.rotation as usize),
+            "opacity" => Some(&raw const self.opacity as usize),
+            "skew" => Some(&raw const self.skew as usize),
+            "skewAxis" => Some(&raw const self.skew_axis as usize),
+            "positionX" => Some(&raw const self.position_x as usize),
+            "positionY" => Some(&raw const self.position_y as usize),
+            "positionZ" => Some(&raw const self.position_z as usize),
+            "anchorZ" => Some(&raw const self.anchor_z as usize),
+            "scaleZ" => Some(&raw const self.scale_z as usize),
+            "rotationX" => Some(&raw const self.rotation_x as usize),
+            "rotationY" => Some(&raw const self.rotation_y as usize),
+            "orientationX" => Some(&raw const self.orientation_x as usize),
+            "orientationY" => Some(&raw const self.orientation_y as usize),
+            "orientationZ" => Some(&raw const self.orientation_z as usize),
+            _ => None,
+        }
+    }
+}
+
 pub fn transform(r: &mut Reader, t: usize) -> TransformT {
     if !r.enter() {
         return TransformT::default();
@@ -1152,6 +1178,18 @@ impl Default for RectShapeT {
     }
 }
 
+impl RectShapeT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "position" => Some(&raw const self.position as usize),
+            "size" => Some(&raw const self.size as usize),
+            "roundness" => Some(&raw const self.roundness as usize),
+            _ => None,
+        }
+    }
+}
+
 pub fn rect_shape(r: &mut Reader, t: usize) -> RectShapeT {
     if !r.enter() {
         return RectShapeT::default();
@@ -1183,6 +1221,17 @@ impl Default for EllipseShapeT {
     }
 }
 
+impl EllipseShapeT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "position" => Some(&raw const self.position as usize),
+            "size" => Some(&raw const self.size as usize),
+            _ => None,
+        }
+    }
+}
+
 pub fn ellipse_shape(r: &mut Reader, t: usize) -> EllipseShapeT {
     if !r.enter() {
         return EllipseShapeT::default();
@@ -1205,6 +1254,16 @@ impl Default for PathShapeT {
     fn default() -> Self {
         PathShapeT {
             path: PathValueT::NONE,
+        }
+    }
+}
+
+impl PathShapeT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "path" => Some(&raw const self.path as usize),
+            _ => None,
         }
     }
 }
@@ -1233,6 +1292,17 @@ impl Default for FillShapeT {
             color: ColorValueT::NONE,
             opacity: ScalarValueT::NONE,
             rule: FillRule(0),
+        }
+    }
+}
+
+impl FillShapeT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "color" => Some(&raw const self.color as usize),
+            "opacity" => Some(&raw const self.opacity as usize),
+            _ => None,
         }
     }
 }
@@ -1275,6 +1345,18 @@ impl Default for StrokeShapeT {
     }
 }
 
+impl StrokeShapeT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "color" => Some(&raw const self.color as usize),
+            "opacity" => Some(&raw const self.opacity as usize),
+            "width" => Some(&raw const self.width as usize),
+            _ => None,
+        }
+    }
+}
+
 pub fn stroke_shape(r: &mut Reader, t: usize) -> StrokeShapeT {
     if !r.enter() {
         return StrokeShapeT::default();
@@ -1303,6 +1385,16 @@ impl Default for DashT {
         DashT {
             kind: DashKind(0),
             value: ScalarValueT::NONE,
+        }
+    }
+}
+
+impl DashT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "value" => Some(&raw const self.value as usize),
+            _ => None,
         }
     }
 }
@@ -1344,6 +1436,20 @@ impl Default for GradientFillShapeT {
             rule: FillRule(0),
             highlight_length: ScalarValueT::NONE,
             highlight_angle: ScalarValueT::NONE,
+        }
+    }
+}
+
+impl GradientFillShapeT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "startPoint" => Some(&raw const self.start_point as usize),
+            "endPoint" => Some(&raw const self.end_point as usize),
+            "opacity" => Some(&raw const self.opacity as usize),
+            "highlightLength" => Some(&raw const self.highlight_length as usize),
+            "highlightAngle" => Some(&raw const self.highlight_angle as usize),
+            _ => None,
         }
     }
 }
@@ -1404,6 +1510,21 @@ impl Default for GradientStrokeShapeT {
     }
 }
 
+impl GradientStrokeShapeT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "startPoint" => Some(&raw const self.start_point as usize),
+            "endPoint" => Some(&raw const self.end_point as usize),
+            "opacity" => Some(&raw const self.opacity as usize),
+            "width" => Some(&raw const self.width as usize),
+            "highlightLength" => Some(&raw const self.highlight_length as usize),
+            "highlightAngle" => Some(&raw const self.highlight_angle as usize),
+            _ => None,
+        }
+    }
+}
+
 pub fn gradient_stroke_shape(r: &mut Reader, t: usize) -> GradientStrokeShapeT {
     if !r.enter() {
         return GradientStrokeShapeT::default();
@@ -1442,6 +1563,18 @@ impl Default for TrimShapeT {
             end: ScalarValueT::NONE,
             offset: ScalarValueT::NONE,
             mode: TrimMode(1),
+        }
+    }
+}
+
+impl TrimShapeT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "start" => Some(&raw const self.start as usize),
+            "end" => Some(&raw const self.end as usize),
+            "offset" => Some(&raw const self.offset as usize),
+            _ => None,
         }
     }
 }
@@ -1513,6 +1646,22 @@ impl Default for PolystarShapeT {
     }
 }
 
+impl PolystarShapeT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "position" => Some(&raw const self.position as usize),
+            "points" => Some(&raw const self.points as usize),
+            "rotation" => Some(&raw const self.rotation as usize),
+            "outerRadius" => Some(&raw const self.outer_radius as usize),
+            "outerRoundness" => Some(&raw const self.outer_roundness as usize),
+            "innerRadius" => Some(&raw const self.inner_radius as usize),
+            "innerRoundness" => Some(&raw const self.inner_roundness as usize),
+            _ => None,
+        }
+    }
+}
+
 pub fn polystar_shape(r: &mut Reader, t: usize) -> PolystarShapeT {
     if !r.enter() {
         return PolystarShapeT::default();
@@ -1541,6 +1690,16 @@ impl Default for RoundedCornersShapeT {
     fn default() -> Self {
         RoundedCornersShapeT {
             radius: ScalarValueT::NONE,
+        }
+    }
+}
+
+impl RoundedCornersShapeT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "radius" => Some(&raw const self.radius as usize),
+            _ => None,
         }
     }
 }
@@ -1579,6 +1738,19 @@ impl Default for RepeaterShapeT {
     }
 }
 
+impl RepeaterShapeT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "copies" => Some(&raw const self.copies as usize),
+            "offset" => Some(&raw const self.offset as usize),
+            "startOpacity" => Some(&raw const self.start_opacity as usize),
+            "endOpacity" => Some(&raw const self.end_opacity as usize),
+            _ => None,
+        }
+    }
+}
+
 pub fn repeater_shape(r: &mut Reader, t: usize) -> RepeaterShapeT {
     if !r.enter() {
         return RepeaterShapeT::default();
@@ -1608,6 +1780,17 @@ impl Default for ZigZagShapeT {
             size: ScalarValueT::NONE,
             ridges: ScalarValueT::NONE,
             point: ZigZagPoint(1),
+        }
+    }
+}
+
+impl ZigZagShapeT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "size" => Some(&raw const self.size as usize),
+            "ridges" => Some(&raw const self.ridges as usize),
+            _ => None,
         }
     }
 }
@@ -1642,6 +1825,17 @@ impl Default for OffsetPathShapeT {
     }
 }
 
+impl OffsetPathShapeT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "amount" => Some(&raw const self.amount as usize),
+            "miterLimit" => Some(&raw const self.miter_limit as usize),
+            _ => None,
+        }
+    }
+}
+
 pub fn offset_path_shape(r: &mut Reader, t: usize) -> OffsetPathShapeT {
     if !r.enter() {
         return OffsetPathShapeT::default();
@@ -1668,6 +1862,16 @@ impl Default for PuckerBloatShapeT {
     }
 }
 
+impl PuckerBloatShapeT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "amount" => Some(&raw const self.amount as usize),
+            _ => None,
+        }
+    }
+}
+
 pub fn pucker_bloat_shape(r: &mut Reader, t: usize) -> PuckerBloatShapeT {
     if !r.enter() {
         return PuckerBloatShapeT::default();
@@ -1690,6 +1894,17 @@ impl Default for TwistShapeT {
         TwistShapeT {
             angle: ScalarValueT::NONE,
             center: VectorValueT::NONE,
+        }
+    }
+}
+
+impl TwistShapeT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "angle" => Some(&raw const self.angle as usize),
+            "center" => Some(&raw const self.center as usize),
+            _ => None,
         }
     }
 }
@@ -1778,6 +1993,29 @@ pub enum ShapeItemT {
     PuckerBloatShape(Box<PuckerBloatShapeT>),
     TwistShape(Box<TwistShapeT>),
     MergePathsShape(Box<MergePathsShapeT>),
+}
+
+impl ShapeItemT {
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match self {
+            ShapeItemT::RectShape(it) => it.property(name),
+            ShapeItemT::EllipseShape(it) => it.property(name),
+            ShapeItemT::PathShape(it) => it.property(name),
+            ShapeItemT::FillShape(it) => it.property(name),
+            ShapeItemT::StrokeShape(it) => it.property(name),
+            ShapeItemT::GradientFillShape(it) => it.property(name),
+            ShapeItemT::GradientStrokeShape(it) => it.property(name),
+            ShapeItemT::TrimShape(it) => it.property(name),
+            ShapeItemT::PolystarShape(it) => it.property(name),
+            ShapeItemT::RoundedCornersShape(it) => it.property(name),
+            ShapeItemT::RepeaterShape(it) => it.property(name),
+            ShapeItemT::ZigZagShape(it) => it.property(name),
+            ShapeItemT::OffsetPathShape(it) => it.property(name),
+            ShapeItemT::PuckerBloatShape(it) => it.property(name),
+            ShapeItemT::TwistShape(it) => it.property(name),
+            _ => None,
+        }
+    }
 }
 
 fn shape_item(r: &mut Reader, t: usize, slot: u16) -> ShapeItemT {
@@ -1869,6 +2107,19 @@ impl Default for MaskT {
     }
 }
 
+impl MaskT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "path" => Some(&raw const self.path as usize),
+            "opacity" => Some(&raw const self.opacity as usize),
+            "expansion" => Some(&raw const self.expansion as usize),
+            "feather" => Some(&raw const self.feather as usize),
+            _ => None,
+        }
+    }
+}
+
 pub fn mask(r: &mut Reader, t: usize) -> MaskT {
     if !r.enter() {
         return MaskT::default();
@@ -1922,6 +2173,16 @@ impl Default for GaussianBlurFilterT {
     }
 }
 
+impl GaussianBlurFilterT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "blurriness" => Some(&raw const self.blurriness as usize),
+            _ => None,
+        }
+    }
+}
+
 pub fn gaussian_blur_filter(r: &mut Reader, t: usize) -> GaussianBlurFilterT {
     if !r.enter() {
         return GaussianBlurFilterT::default();
@@ -1951,6 +2212,20 @@ impl Default for DropShadowFilterT {
             direction: ScalarValueT::NONE,
             distance: ScalarValueT::NONE,
             softness: ScalarValueT::NONE,
+        }
+    }
+}
+
+impl DropShadowFilterT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "color" => Some(&raw const self.color as usize),
+            "opacity" => Some(&raw const self.opacity as usize),
+            "direction" => Some(&raw const self.direction as usize),
+            "distance" => Some(&raw const self.distance as usize),
+            "softness" => Some(&raw const self.softness as usize),
+            _ => None,
         }
     }
 }
@@ -2114,6 +2389,16 @@ impl Default for PrecompLayerT {
     }
 }
 
+impl PrecompLayerT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "timeRemap" => Some(&raw const self.time_remap as usize),
+            _ => None,
+        }
+    }
+}
+
 pub fn precomp_layer(r: &mut Reader, t: usize) -> PrecompLayerT {
     if !r.enter() {
         return PrecompLayerT::default();
@@ -2177,6 +2462,17 @@ impl Default for TextPathT {
             reverse: false,
             perpendicular: true,
             force_alignment: false,
+        }
+    }
+}
+
+impl TextPathT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "firstMargin" => Some(&raw const self.first_margin as usize),
+            "lastMargin" => Some(&raw const self.last_margin as usize),
+            _ => None,
         }
     }
 }
@@ -2283,6 +2579,18 @@ impl Default for CameraLayerT {
     }
 }
 
+impl CameraLayerT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "zoom" => Some(&raw const self.zoom as usize),
+            "lookAt" => Some(&raw const self.look_at as usize),
+            "lookAtZ" => Some(&raw const self.look_at_z as usize),
+            _ => None,
+        }
+    }
+}
+
 pub fn camera_layer(r: &mut Reader, t: usize) -> CameraLayerT {
     if !r.enter() {
         return CameraLayerT::default();
@@ -2307,6 +2615,16 @@ impl Default for AudioLayerT {
         AudioLayerT {
             audio: -1,
             volume: ScalarValueT::NONE,
+        }
+    }
+}
+
+impl AudioLayerT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "volume" => Some(&raw const self.volume as usize),
+            _ => None,
         }
     }
 }
@@ -2553,6 +2871,26 @@ impl Default for TextAnimatorT {
     }
 }
 
+impl TextAnimatorT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "rangeStart" => Some(&raw const self.range_start as usize),
+            "rangeEnd" => Some(&raw const self.range_end as usize),
+            "rangeOffset" => Some(&raw const self.range_offset as usize),
+            "amount" => Some(&raw const self.amount as usize),
+            "easeHigh" => Some(&raw const self.ease_high as usize),
+            "easeLow" => Some(&raw const self.ease_low as usize),
+            "fillColor" => Some(&raw const self.fill_color as usize),
+            "strokeColor" => Some(&raw const self.stroke_color as usize),
+            "strokeWidth" => Some(&raw const self.stroke_width as usize),
+            "tracking" => Some(&raw const self.tracking as usize),
+            "smoothness" => Some(&raw const self.smoothness as usize),
+            _ => None,
+        }
+    }
+}
+
 pub fn text_animator(r: &mut Reader, t: usize) -> TextAnimatorT {
     if !r.enter() {
         return TextAnimatorT::default();
@@ -2698,6 +3036,18 @@ impl Default for EffectControlT {
             scalar: ScalarValueT::NONE,
             vector: VectorValueT::NONE,
             color: ColorValueT::NONE,
+        }
+    }
+}
+
+impl EffectControlT {
+    /// Where a property is in memory, by its name in the TypeScript player.
+    pub fn property(&self, name: &str) -> Option<usize> {
+        match name {
+            "scalar" => Some(&raw const self.scalar as usize),
+            "vector" => Some(&raw const self.vector as usize),
+            "color" => Some(&raw const self.color as usize),
+            _ => None,
         }
     }
 }

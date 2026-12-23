@@ -10,8 +10,11 @@ use crate::format::*;
 pub enum Problem {
     NotAnAnimation,
     Damaged,
-    /// The file needs a feature that this can't draw.
-    Needs(&'static str),
+    /// The file needs a feature with this number, which this can't draw.
+    Needs(u8),
+    Newer(u16),
+    /// A precomp that has itself inside, so that drawing it would never end.
+    Circular(String),
 }
 
 impl Problem {
@@ -19,7 +22,9 @@ impl Problem {
         match self {
             Problem::NotAnAnimation => String::from("These bytes are not a ygg-animation file (.yggab): they do not start with the YGGA tag. Is the URL right, and is it served as a binary file?"),
             Problem::Damaged => String::from("The file is damaged."),
-            Problem::Needs(name) => format!("This file needs a feature this player does not have ({name}); update ygg-animation"),
+            Problem::Needs(number) => format!("This file needs a feature this player does not have (#{number}); update ygg-animation-rattle"),
+            Problem::Newer(version) => format!("This file is format version {version}; this build reads up to {VERSION}"),
+            Problem::Circular(id) => format!("Precomp \"{id}\" contains itself"),
         }
     }
 }
@@ -101,6 +106,46 @@ impl<'a> Collect<'a> for Reader<'a> {
     }
 }
 
+/// The newest version of the format that this reads.
+const VERSION: u16 = 1;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Seen {
+    Not,
+    /// The search is inside it.
+    Open,
+    Done,
+}
+
+/// The first precomp found, from one of them inward, that is inside itself. It keeps its own list of
+/// where it is, since a file may have more of them inside each other than there is stack for.
+fn circle(precomps: &[PrecompT], from: usize, seen: &mut [Seen]) -> Option<usize> {
+    if seen[from] == Seen::Done {
+        return None;
+    }
+    seen[from] = Seen::Open;
+    let mut open = vec![(from, 0)];
+    while let Some((at, next)) = open.last_mut() {
+        let Some(layer) = precomps[*at].layers.as_ref().and_then(|it| it.get(*next)) else {
+            seen[*at] = Seen::Done;
+            open.pop();
+            continue;
+        };
+        *next += 1;
+        let LayerContentT::PrecompLayer(it) = &layer.content else { continue };
+        let Some(inside) = usize::try_from(it.precomp).ok().filter(|it| *it < precomps.len()) else { continue };
+        match seen[inside] {
+            Seen::Open => return Some(inside),
+            Seen::Done => {}
+            Seen::Not => {
+                seen[inside] = Seen::Open;
+                open.push((inside, 0));
+            }
+        }
+    }
+    None
+}
+
 /// Reads a whole file, and says so if it can't be drawn as it should be.
 pub fn decode(data: &[u8]) -> Result<AnimationT, Problem> {
     if data.len() < 8 || data[4..8] != *b"YGGA" {
@@ -112,22 +157,21 @@ pub fn decode(data: &[u8]) -> Result<AnimationT, Problem> {
     if r.damaged {
         return Err(Problem::Damaged);
     }
-    // Shaping is also what text in a box or along a path needs, and there is no text yet.
-    if made.required_features.iter().flatten().any(|it| *it == Feature::Shaping) && has_shaped_text(&made) {
-        return Err(Problem::Needs("shaping"));
+    if let Some(it) = made.required_features.iter().flatten().find(|it| !(1..=Feature::Filters.0).contains(&it.0)) {
+        return Err(Problem::Needs(it.0));
+    }
+    if made.format_version > VERSION {
+        return Err(Problem::Newer(made.format_version));
+    }
+    let precomps = made.precomps.as_deref().unwrap_or(&[]);
+    let mut seen = vec![Seen::Not; precomps.len()];
+    for i in 0..precomps.len() {
+        if let Some(it) = circle(precomps, i, &mut seen) {
+            return Err(Problem::Circular(precomps[it].id.clone().unwrap_or_default()));
+        }
     }
     expand_animation(&mut made);
     Ok(made)
-}
-
-fn has_shaped_text(animation: &AnimationT) -> bool {
-    let inside = animation.precomps.iter().flatten().flat_map(|it| it.layers.iter().flatten());
-    animation.layers.iter().flatten().chain(inside).any(|layer| match &layer.content {
-        LayerContentT::TextLayer(text) => {
-            text.path.is_some() || text.documents.iter().flatten().any(|it| it.box_size.as_ref().is_some_and(|all| !all.is_empty()))
-        }
-        _ => false,
-    })
 }
 
 /// Steps per unit of a packed path coordinate.

@@ -533,9 +533,10 @@ impl Plan {
             let style = edge_style(mask);
             let kept = Rc::new(vec![c.clone()]);
             self.outline.clear();
-            self.outline.fill(outline, m);
             if mask.expansion > 0.0 {
-                self.outline.stroke(&kept, &style, m);
+                self.grown_outline(&kept, &style, m);
+            } else {
+                self.outline.fill(outline, m);
             }
             self.white(one);
             if mask.expansion < 0.0 {
@@ -578,6 +579,16 @@ impl Plan {
         [x0 as f32, y0 as f32, x1 as f32, y1 as f32]
     }
 
+    /// Adds what a contour covers together with the stroke along it. The two may wind in opposite
+    /// directions, and would then cancel out where they overlap. So the inside counts more often than
+    /// a stroke overlaps itself.
+    fn grown_outline(&mut self, contours: &Rc<Vec<Contour>>, style: &StrokeStyle, m: &Affine) {
+        for _ in 0..5 {
+            self.outline.fill(contours, m);
+        }
+        self.outline.stroke(contours, style, m);
+    }
+
     /// Adds a box around all of `area` to the outline.
     fn whole_outline(&mut self) {
         let area = self.area;
@@ -609,9 +620,10 @@ impl Plan {
                 for mask in masks {
                     self.outline.clear();
                     if let Some(c) = &mask.contour {
-                        self.outline.fill(std::slice::from_ref(c), &mask.transform);
                         if mask.expansion > 0.0 {
-                            self.outline.stroke(&Rc::new(vec![c.clone()]), &edge_style(mask), &mask.transform);
+                            self.grown_outline(&Rc::new(vec![c.clone()]), &edge_style(mask), &mask.transform);
+                        } else {
+                            self.outline.fill(std::slice::from_ref(c), &mask.transform);
                         }
                     }
                     match mask.mode {

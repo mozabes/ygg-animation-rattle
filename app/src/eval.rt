@@ -2,9 +2,14 @@
 //! `render.ts` function for function (`render_comp`, `render_layer`, `walk`, `draw_style`, ...) so
 //! the two can be read side by side.
 
+pub mod stage;
+
 use crate::boolean::{BooleanOp, combine_paths};
 use crate::geometry::*;
+use crate::driven;
 use crate::kept::Kept;
+use crate::reach::reach_of as reach_of_node;
+use crate::text;
 use crate::modifiers::{offset_path, pucker_bloat, twist, zig_zag};
 use crate::properties::*;
 use crate::space3::*;
@@ -123,6 +128,30 @@ impl<'a> Comp<'a> {
     }
 }
 
+fn comp_of(inside: Inside, layers: &[LayerT], frame: f64) -> Comp<'_> {
+    Comp {
+        layers,
+        by_index: OnceCell::new(),
+        base: inside.base,
+        frame,
+        worlds: RefCell::new(vec![None; layers.len()]),
+        inside,
+        models: RefCell::new(Vec::new()),
+        camera: OnceCell::new(),
+        flat: Cell::new(None),
+    }
+}
+
+/// The time in a precomp layer's composition when the one around it is at `frame`.
+fn inner_frame(anim: &AnimationT, layer: &LayerT, it: &PrecompLayerT, frame: f64) -> f64 {
+    if !is_set(&it.time_remap) {
+        let stretch = layer.time_stretch as f64;
+        return (frame - layer.start_time as f64) / if stretch != 0.0 { stretch } else { 1.0 };
+    }
+    let inner = resolve_scalar(&it.time_remap, frame, 0.0) * anim.frame_rate as f64;
+    if inner == layer.out_point as f64 { layer.out_point as f64 - 1.0 } else { inner }
+}
+
 /// The turn "auto orient" adds along the motion path.
 fn orient_angle(layer: &LayerT, frame: f64) -> f64 {
     match layer.transform.as_deref() {
@@ -150,6 +179,7 @@ fn model_of(comp: &Comp<'_>, layer: &LayerT, depth: u32) -> Mat4 {
     if let Some(Some(m)) = comp.models.borrow().get(place) {
         return *m;
     }
+    driven::prepare(layer, comp.frame);
     let own = local_matrix(layer.transform.as_deref(), comp.frame, orient_angle(layer, comp.frame));
     let model = match parent_of(comp, layer) {
         Some(p) if depth < 64 => mul4(&model_of(comp, p, depth + 1), &own),
@@ -174,9 +204,11 @@ fn comp_camera(comp: &Comp<'_>) -> Camera {
         let found = comp.layers.iter().find(|l| matches!(l.content, LayerContentT::CameraLayer(_)) && showing(l, comp.frame));
         let Some(layer) = found else { return default_camera(width, height) };
         let LayerContentT::CameraLayer(camera) = &layer.content else { return default_camera(width, height) };
+        driven::prepare(layer, comp.frame);
         let mut parents = Vec::new();
         let mut next = parent_of(comp, layer);
         while let Some(p) = next.filter(|_| parents.len() < 64) {
+            driven::prepare(p, comp.frame);
             parents.push(p.transform.as_deref());
             next = parent_of(comp, p);
         }
@@ -248,6 +280,7 @@ fn layer_world(comp: &Comp<'_>, layer: &LayerT, depth: u32) -> Affine {
     if let Some(w) = comp.worlds.borrow()[place] {
         return w;
     }
+    driven::prepare(layer, comp.frame);
     let parent = if layer.parent_index >= 0 && depth < 64 { comp.layer(layer.parent_index) } else { None };
     let outer = match parent {
         Some(p) if !std::ptr::eq(p, layer) => layer_world(comp, p, depth + 1),
@@ -299,10 +332,21 @@ fn shapes_of(layer: &LayerT) -> &[ShapeT] {
     }
 }
 
-/// What a shape layer draws, in its own space.
-struct Still {
-    nodes: Vec<Node>,
-    paints: usize,
+/// What a shape or text layer draws, in its own space.
+pub struct Still {
+    pub nodes: Vec<Node>,
+    /// How many of them could overlap.
+    pub paints: usize,
+}
+
+/// What a layer has to draw, once it is worked out.
+enum Content<'a> {
+    Shapes(ShapeState<'a>),
+    Still(Rc<Still>),
+    /// Text in one of the browser's fonts.
+    System,
+    /// The layer itself says it all.
+    Other,
 }
 
 impl Still {
@@ -323,17 +367,7 @@ impl Still {
 
 impl<'a> Eval<'a> {
     fn render_comp(&self, out: &mut Vec<Node>, inside: Inside, layers: &'a [LayerT], frame: f64, alpha: f64) {
-        let comp = Comp {
-            layers,
-            by_index: OnceCell::new(),
-            base: inside.base,
-            frame,
-            worlds: RefCell::new(vec![None; layers.len()]),
-            inside,
-            models: RefCell::new(Vec::new()),
-            camera: OnceCell::new(),
-            flat: Cell::new(None),
-        };
+        let comp = comp_of(inside, layers, frame);
         for layer in paint_order(&comp) {
             self.render_layer(out, &comp, layer, alpha, false);
         }
@@ -353,6 +387,7 @@ impl<'a> Eval<'a> {
         if matches!(layer.content, LayerContentT::NullLayer(_) | LayerContentT::CameraLayer(_) | LayerContentT::AudioLayer(_)) {
             return;
         }
+        driven::prepare(layer, frame);
         if let LayerContentT::SlotLayer(slot) = &layer.content {
             let opacity = (alpha * opacity_of(layer.transform.as_deref(), frame)).min(1.0);
             // A matte source is never shown, so neither is a slot reached through one.
@@ -375,10 +410,6 @@ impl<'a> Eval<'a> {
             }
             return;
         }
-        // Text layers are not evaluated yet (see the crate docs): they draw nothing.
-        if matches!(layer.content, LayerContentT::TextLayer(_)) {
-            return;
-        }
         let opacity = alpha * opacity_of(layer.transform.as_deref(), frame);
         if opacity <= 0.0 {
             return;
@@ -398,16 +429,12 @@ impl<'a> Eval<'a> {
         let filters = if layer.filters.iter().flatten().next().is_some() { device_filters(layer, world, frame) } else { Vec::new() };
         let filtered = !filters.is_empty();
         let op = blend_of(layer.blend_mode);
-        let still = if is_shape_layer(layer) { self.still(comp, layer) } else { None };
-        let shapes = if is_shape_layer(layer) && still.is_none() { Some(build_shapes(shapes_of(layer), frame)) } else { None };
-        let paints = match &still {
-            Some(it) => it.paints,
-            None => paint_count(layer, shapes.as_ref()),
+        let content = match self.still(comp, layer) {
+            Some(it) => Content::Still(it),
+            None => self.content(layer, frame),
         };
-        let draw = |out: &mut Vec<Node>, alpha: f64, blend: sc::Blend| match &still {
-            Some(it) => it.draw(out, world, alpha, blend),
-            None => self.draw_content(out, comp, layer, world, alpha, blend, shapes.as_ref()),
-        };
+        let paints = paint_count(layer, &content);
+        let draw = |out: &mut Vec<Node>, alpha: f64, blend: sc::Blend| self.draw_content(out, comp, layer, world, alpha, blend, &content);
 
         // Partial opacity only needs the layer flattened first when two paints can overlap.
         if !has_masks && !has_matte && !filtered && (opacity >= 1.0 || paints <= 1) {
@@ -435,17 +462,29 @@ impl<'a> Eval<'a> {
         out.push(Node::Isolated(Box::new(sc::Isolated { opacity: opacity as f32, blend: op, body, masks: scene_masks, filters, matte })));
     }
 
+    fn content(&self, layer: &'a LayerT, frame: f64) -> Content<'a> {
+        match &layer.content {
+            LayerContentT::ShapeLayer(_) => Content::Shapes(build_shapes(shapes_of(layer), frame)),
+            LayerContentT::TextLayer(it) if text::is_system(self.anim, it, frame) => Content::System,
+            LayerContentT::TextLayer(it) => Content::Still(text::shapes(self.anim, layer, it, frame)),
+            _ => Content::Other,
+        }
+    }
+
     /// What a shape layer draws, if nothing in it changes from one frame to the next.
     fn still(&self, comp: &Comp<'a>, layer: &'a LayerT) -> Option<Rc<Still>> {
+        if !is_shape_layer(layer) {
+            return None;
+        }
         let place = layer as *const LayerT;
         if let Some(known) = STILL.with(|it| it.borrow().get(place).cloned()) {
             return known;
         }
         let (made, is_still) = is_still(|| {
-            let shapes = build_shapes(shapes_of(layer), comp.frame);
+            let content = self.content(layer, comp.frame);
             let mut nodes = Vec::new();
-            self.draw_content(&mut nodes, comp, layer, Affine::IDENTITY, 1.0, sc::Blend::Normal, Some(&shapes));
-            Still { nodes, paints: paint_count(layer, Some(&shapes)) }
+            self.draw_content(&mut nodes, comp, layer, Affine::IDENTITY, 1.0, sc::Blend::Normal, &content);
+            Still { nodes, paints: paint_count(layer, &content) }
         });
         let made = if is_still { Some(Rc::new(made)) } else { None };
         STILL.with(|it| it.borrow_mut().insert(place, made.clone()));
@@ -455,8 +494,8 @@ impl<'a> Eval<'a> {
     /// A tilted 3D layer: drawn flat with its masks, warped into place, then matted and composited.
     fn render_plane(&self, out: &mut Vec<Node>, comp: &Comp<'a>, layer: &'a LayerT, h: &Mat3, opacity: f64) {
         let frame = comp.frame;
-        let shapes = if is_shape_layer(layer) { Some(build_shapes(shapes_of(layer), frame)) } else { None };
-        let Some([x, y, w, hgt]) = self.local_bounds(comp, layer, shapes.as_ref()) else { return };
+        let content = self.content(layer, frame);
+        let Some([x, y, w, hgt]) = self.local_bounds(comp, layer, &content) else { return };
         if project_rect(h, x, y, w, hgt).is_empty() {
             return;
         }
@@ -466,7 +505,7 @@ impl<'a> Eval<'a> {
         let matrix = mul3(h, &[1.0 / scale, 0.0, x, 0.0, 1.0 / scale, y, 0.0, 0.0, 1.0]);
         comp.flat.set(Some(mul3(&comp.inside.to_picture, &matrix)));
         let mut body = Vec::new();
-        self.draw_content(&mut body, comp, layer, flat, 1.0, sc::Blend::Normal, shapes.as_ref());
+        self.draw_content(&mut body, comp, layer, flat, 1.0, sc::Blend::Normal, &content);
         comp.flat.set(None);
         let masks = drawn_masks(layer);
         if !masks.is_empty() {
@@ -491,7 +530,7 @@ impl<'a> Eval<'a> {
     }
 
     /// Where a layer's content is in its own space, `[x, y, width, height]`.
-    fn local_bounds(&self, comp: &Comp<'a>, layer: &LayerT, shapes: Option<&ShapeState>) -> Option<[f64; 4]> {
+    fn local_bounds(&self, comp: &Comp<'a>, layer: &LayerT, content: &Content) -> Option<[f64; 4]> {
         let frame = comp.frame;
         let mut e = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
         let mut add = |m: &Affine, p: [f64; 2], pad: f64| {
@@ -511,7 +550,19 @@ impl<'a> Eval<'a> {
             add(&Affine::IDENTITY, [0.0, 0.0], 0.0);
             add(&Affine::IDENTITY, [w, h], 0.0);
         }
-        for style in shapes.iter().flat_map(|s| &s.styles) {
+        if let Content::Still(it) = content {
+            for [x0, y0, x1, y1] in it.nodes.iter().map(reach_of_node) {
+                add(&Affine::IDENTITY, [x0, y0], 0.0);
+                add(&Affine::IDENTITY, [x1, y1], 0.0);
+            }
+        }
+        // The browser knows how large its text is, and this is room enough.
+        if let Content::System = content {
+            add(&Affine::IDENTITY, [-comp.inside.size.0, -comp.inside.size.1], 0.0);
+            add(&Affine::IDENTITY, [comp.inside.size.0, comp.inside.size.1], 0.0);
+        }
+        let styles = if let Content::Shapes(it) = content { &it.styles[..] } else { &[] };
+        for style in styles {
             let pad = match &style.shape.item {
                 ShapeItemT::StrokeShape(s) => stroke_reach(resolve_scalar(&s.width, frame, 1.0), s.line_join, s.miter_limit),
                 ShapeItemT::GradientStrokeShape(s) => stroke_reach(resolve_scalar(&s.width, frame, 1.0), s.line_join, s.miter_limit),
@@ -547,17 +598,24 @@ impl<'a> Eval<'a> {
         sc::Matte { kind, source }
     }
 
-    fn draw_content(&self, out: &mut Vec<Node>, comp: &Comp<'a>, layer: &'a LayerT, world: Affine, alpha: f64, blend: sc::Blend, shapes: Option<&ShapeState>) {
+    fn draw_content(&self, out: &mut Vec<Node>, comp: &Comp<'a>, layer: &'a LayerT, world: Affine, alpha: f64, blend: sc::Blend, content: &Content<'a>) {
         let frame = comp.frame;
         match &layer.content {
-            LayerContentT::ShapeLayer(_) => {
-                if let Some(st) = shapes {
+            LayerContentT::ShapeLayer(_) | LayerContentT::TextLayer(_) => match content {
+                Content::Shapes(st) => {
                     let mut known = None;
                     for style in &st.styles {
                         draw_style(out, style, world, frame, alpha, blend, &mut known);
                     }
                 }
-            }
+                Content::Still(it) => it.draw(out, world, alpha, blend),
+                Content::System => {
+                    if let LayerContentT::TextLayer(it) = &layer.content {
+                        out.extend(text::system(self.anim, it, frame, world, (self.width, self.height), alpha, blend));
+                    }
+                }
+                Content::Other => {}
+            },
             LayerContentT::SolidLayer(s) => {
                 let c = s.color.as_ref();
                 let rgb = c.map_or([0, 0, 0], |c| [js_round_u8(c.r), js_round_u8(c.g), js_round_u8(c.b)]);
@@ -581,16 +639,7 @@ impl<'a> Eval<'a> {
             }
             LayerContentT::PrecompLayer(pl) => {
                 let Some(pc) = self.anim.precomps.as_deref().and_then(|v| usize::try_from(pl.precomp).ok().and_then(|i| v.get(i))) else { return };
-                let inner = if !matches!(pl.time_remap, ScalarValueT::NONE) {
-                    let mut t = resolve_scalar(&pl.time_remap, frame, 0.0) * self.anim.frame_rate as f64;
-                    if t == layer.out_point as f64 {
-                        t = layer.out_point as f64 - 1.0;
-                    }
-                    t
-                } else {
-                    let ts = layer.time_stretch as f64;
-                    (frame - layer.start_time as f64) / if ts != 0.0 { ts } else { 1.0 }
-                };
+                let inner = inner_frame(self.anim, layer, pl, frame);
                 let layers = pc.layers.as_deref().unwrap_or(&[]);
                 let key = slot_key(layer);
                 let path = if key.is_empty() { format!("{}#{}/", comp.inside.path, layer.index) } else { format!("{}{key}/", comp.inside.path) };
@@ -731,11 +780,14 @@ enum Item<'a> {
 }
 
 /// How many separate paint operations a layer makes: more than one means they can overlap.
-fn paint_count(layer: &LayerT, shapes: Option<&ShapeState<'_>>) -> usize {
+fn paint_count(layer: &LayerT, content: &Content<'_>) -> usize {
+    if let Content::Still(it) = content {
+        return it.paints;
+    }
     match &layer.content {
         LayerContentT::SolidLayer(_) | LayerContentT::ImageLayer(_) => 1,
         LayerContentT::ShapeLayer(_) => {
-            let Some(st) = shapes else { return 2 };
+            let Content::Shapes(st) = content else { return 2 };
             let mut n = 0;
             for style in &st.styles {
                 if style.elements.is_empty() {
@@ -1016,6 +1068,7 @@ pub fn forget() {
     STILL.with(|it| it.borrow_mut().clear());
     GEOMETRY.with(|it| it.borrow_mut().clear());
     LENGTHS.with(|it| it.borrow_mut().clear());
+    text::forget();
 }
 
 // ─── Repeaters ───────────────────────────────────────────────────────────
@@ -1317,7 +1370,7 @@ fn device_filters(layer: &LayerT, world: Affine, frame: f64) -> Vec<sc::Filter> 
             }
             FilterItemT::DropShadowFilter(s) => {
                 let opacity = resolve_scalar(&s.opacity, frame, 50.0).clamp(0.0, 100.0) / 100.0;
-                let [r, g, b, a] = if matches!(s.color, ColorValueT::NONE) { [0.0, 0.0, 0.0, 1.0] } else { resolve_color(&s.color, frame) };
+                let [r, g, b, a] = if matches!(s.color, ColorValueT::NONE) && driven::numbers_of(&s.color).is_none() { [0.0, 0.0, 0.0, 1.0] } else { resolve_color(&s.color, frame) };
                 if opacity * a <= 0.0 {
                     continue;
                 }

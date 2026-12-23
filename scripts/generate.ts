@@ -41,6 +41,13 @@ const NUMBERS: Record<string, [string, number]> = {
 };
 const find = (name: string) => known.get(name) ?? (() => { throw new Error(`the schema has no ${name}`); })();
 const snake = (name: string) => name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+const camel = (name: string) => name.replace(/_(\w)/g, (_, letter: string) => letter.toUpperCase());
+/** What can have keyframes, and so can be driven from outside. */
+const VALUES = ["ScalarValue", "VectorValue", "ColorValue", "PathValue"];
+const drivable = (name: string) => {
+  const it = known.get(name);
+  return it?.kind === "table" ? it.fields.filter((field) => VALUES.includes(field.type)) : [];
+};
 const sizeOf = (name: string): number => {
   const it = find(name);
   if (it.kind !== "struct") throw new Error(`${name} has no fixed size`);
@@ -92,6 +99,11 @@ for (const it of kinds) {
     out.push(`            other => write!(f, "<UNKNOWN {other:?}>"),`, "        }", "    }", "}\n");
   } else if (it.kind === "union") {
     out.push(`#[derive(Clone, Debug, PartialEq)]\npub enum ${it.name}T {`, "    NONE,", ...it.members.map((member) => `    ${member}(Box<${member}T>),`), "}\n");
+    if (it.name === "ShapeItem") {
+      const own = it.members.filter((member) => drivable(member).length);
+      out.push("impl ShapeItemT {", "    pub fn property(&self, name: &str) -> Option<usize> {", "        match self {",
+        ...own.map((member) => `            ShapeItemT::${member}(it) => it.property(name),`), "            _ => None,", "        }", "    }", "}\n");
+    }
     out.push(`fn ${snake(it.name)}(r: &mut Reader, t: usize, slot: u16) -> ${it.name}T {`);
     out.push("    let kind = r.u8(t, slot, 0);", `    if kind == 0 {\n        return ${it.name}T::NONE;\n    }`, `    let Some(at) = r.table(t, slot + 1) else { return ${it.name}T::NONE };`, "    match kind {");
     it.members.forEach((member, i) => out.push(`        ${i + 1} => ${it.name}T::${member}(Box::new(${snake(member)}(r, at))),`));
@@ -108,6 +120,11 @@ for (const it of kinds) {
     });
     out.push(`#[derive(Clone, Debug, PartialEq)]\npub struct ${it.name}T {`, ...fields.map((field) => `    pub ${field.name}: ${field.type},`), "}\n");
     out.push(`impl Default for ${it.name}T {`, "    fn default() -> Self {", `        ${it.name}T {`, ...fields.map((field) => `            ${field.name}: ${field.initial},`), "        }", "    }", "}\n");
+    const driven = drivable(it.name);
+    if (driven.length) {
+      out.push(`impl ${it.name}T {`, "    /// Where a property is in memory, by its name in the TypeScript player.", "    pub fn property(&self, name: &str) -> Option<usize> {", "        match name {",
+        ...driven.map((field) => `            "${camel(field.name)}" => Some(&raw const self.${field.name} as usize),`), "            _ => None,", "        }", "    }", "}\n");
+    }
     const unused = fields.length ? "" : "_";
     out.push(`pub fn ${snake(it.name)}(r: &mut Reader, ${unused}t: usize) -> ${it.name}T {`, `    if !r.enter() {\n        return ${it.name}T::default();\n    }`);
     out.push(`    let made = ${it.name}T {`, ...fields.map((field) => `        ${field.name}: ${field.read},`), "    };", "    r.leave();", "    made", "}\n");

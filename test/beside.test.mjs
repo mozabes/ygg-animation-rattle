@@ -1,6 +1,5 @@
 // The real, showcase and motion files have no golden frames, so these are compared with what the
-// TypeScript player draws at the same moment, by the golden test's rule. Expressions are baked into
-// keyframes first, since this player doesn't run them.
+// TypeScript player draws at the same moment, by the golden test's rule. Both run the files' expressions.
 import assert from "node:assert/strict";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -22,13 +21,7 @@ before(async () => {
     const other = await import("/ygg-animation/dist/index.js");
     const module = loadModule("/ygg-animation-rattle/public/player.wasm");
     window.compare = async (name) => {
-      const file = other.deserialize(new Uint8Array(await (await fetch(`/ygg-animation/samples/${name}`)).arrayBuffer()));
-      // Baking fails on this one, in ygg-animation, so both draw it as it is without them.
-      if (name === "real/monster.yggab") {
-        for (const it of [file, ...file.precomps]) for (const layer of it.layers) layer.expressions = [];
-        file.requiredFeatures = file.requiredFeatures.filter((it) => it !== 1);
-      } else other.bakeExpressions(file);
-      const bytes = other.packAnimation(file);
+      const bytes = new Uint8Array(await (await fetch(`/ygg-animation/samples/${name}`)).arrayBuffer());
       const canvases = [0, 1].map(() => document.createElement("canvas"));
       document.body.replaceChildren(...canvases);
       const mine = await createPlayer(canvases[0], bytes, module);
@@ -59,10 +52,9 @@ before(async () => {
         }
         results.push({ frame, percent: (100 * off) / (w * h), average: sum / (3 * w * h) });
       }
-      const { leftOut } = mine;
       mine.close();
       theirs.destroy();
-      return { results, leftOut };
+      return results;
     };
   });
 });
@@ -70,12 +62,8 @@ after(() => its.close());
 
 for (const name of names) {
   test(name, async () => {
-    const { results, leftOut } = await its.page.evaluate((it) => window.compare(it), name);
+    const results = await its.page.evaluate((it) => window.compare(it), name);
     const said = results.map((it) => `frame ${it.frame}: ${it.percent.toFixed(3)}%, ${it.average.toFixed(2)} on average`);
-    if (leftOut.length) {
-      assert.deepEqual([name, leftOut], ["real/banner.yggab", ["text"]]);
-      return;
-    }
     assert.ok(results.every((it) => it.percent <= (KNOWN[name] ?? 0.3) && it.average <= 0.7), said.join("; "));
   });
 }

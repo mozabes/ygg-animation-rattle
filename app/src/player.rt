@@ -1,14 +1,20 @@
 //! The functions that the page calls. `web/player.js` is its half.
 
 use crate::eval::{Frame, evaluate};
-use crate::format::{AnimationT, Feature};
+use crate::affine::Affine;
+use crate::driven::{self, Value};
+use crate::eval::stage::Stage;
+use crate::format::{AnimationT, LayerContentT, LayerT, RgbaT, TextDocumentT, TextJustify};
+use crate::geometry::from_flat;
 use crate::gpu::Renderer;
+use crate::scene::Scene;
 use ygg_web::gpu::{Texture, size};
 
 mod js {
     unsafe extern "C" {
         /// Why a file can't be played.
         pub unsafe fn js_problem(text: *const u8, size: usize);
+        pub unsafe fn js_facts(text: *const u8, size: usize);
     }
 }
 
@@ -17,6 +23,11 @@ pub struct Player {
     /// For measurements that need no GPU.
     plan: crate::plan::Plan,
     renderer: Option<Renderer>,
+    /// The composition's place on the canvas. Without one it is made to fit.
+    base: Option<Affine>,
+    stage: Option<Stage>,
+    /// The documents of text layers that the page changed, as they were, by the layer's number.
+    documents: Vec<(usize, Vec<TextDocumentT>)>,
 }
 
 /// Room for a file, which JS then fills in.
@@ -35,7 +46,7 @@ pub unsafe extern "C" fn room_at(room: *mut Vec<u8>) -> *const u8 {
 pub unsafe extern "C" fn open(room: *mut Vec<u8>) -> *mut Player {
     let file = unsafe { Box::from_raw(room) };
     match crate::read::decode(&file) {
-        Ok(animation) => Box::into_raw(Box::new(Player { animation, plan: crate::plan::Plan::new(), renderer: None })),
+        Ok(animation) => Box::into_raw(Box::new(Player { animation, plan: crate::plan::Plan::new(), renderer: None, base: None, stage: None, documents: Vec::new() })),
         Err(problem) => {
             let text = problem.text();
             unsafe { js::js_problem(text.as_ptr(), text.len()) };
@@ -48,49 +59,96 @@ pub unsafe extern "C" fn open(room: *mut Vec<u8>) -> *mut Player {
 pub unsafe extern "C" fn close(player: *mut Player) {
     drop(unsafe { Box::from_raw(player) });
     crate::eval::forget();
+    driven::clear();
 }
 
-/// Its width, height, frames a second, and first and last frame.
+// ─── What is in the file ─────────────────────────────────────────────────
+
+fn quoted(out: &mut String, text: &Option<String>) {
+    out.push('"');
+    for ch in text.as_deref().unwrap_or("").chars() {
+        match ch {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+}
+
+/// A list of objects, each with some texts and some numbers.
+fn listed<T>(out: &mut String, name: &str, all: &Option<Vec<T>>, write: impl Fn(&mut String, &T)) {
+    out.push_str(&format!(",\"{name}\":["));
+    for (i, it) in all.iter().flatten().enumerate() {
+        out.push_str(if i == 0 { "{" } else { ",{" });
+        write(out, it);
+        out.push('}');
+    }
+    out.push(']');
+}
+
+fn number(it: f32) -> f64 {
+    if it.is_finite() { it as f64 } else { 0.0 }
+}
+
+/// Gives JS what it needs to know of the file, as JSON.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fact(player: *const Player, which: u32) -> f64 {
+pub unsafe extern "C" fn facts(player: *const Player) {
     let it = unsafe { &(*player).animation };
-    (match which {
-        0 => it.width,
-        1 => it.height,
-        2 => it.frame_rate,
-        3 => it.in_point,
-        _ => it.out_point,
-    }) as f64
+    let mut out = format!(
+        "{{\"width\":{:?},\"height\":{:?},\"frameRate\":{:?},\"inPoint\":{:?},\"outPoint\":{:?}",
+        number(it.width), number(it.height), number(it.frame_rate), number(it.in_point), number(it.out_point),
+    );
+    let features: Vec<u8> = it.required_features.iter().flatten().map(|it| it.0).collect();
+    out.push_str(&format!(",\"features\":{features:?}"));
+    listed(&mut out, "images", &it.images, |out, it| {
+        for (name, text) in [("id", &it.id), ("uri", &it.uri), ("mime", &it.mime)] {
+            out.push_str(&format!("\"{name}\":"));
+            quoted(out, text);
+            out.push(',');
+        }
+        out.push_str(&format!("\"width\":{:?},\"height\":{:?}", number(it.width), number(it.height)));
+    });
+    listed(&mut out, "fonts", &it.fonts, |out, it| {
+        out.push_str("\"family\":");
+        quoted(out, &it.family);
+        out.push_str(",\"style\":");
+        quoted(out, &it.style);
+    });
+    listed(&mut out, "markers", &it.markers, |out, it| {
+        out.push_str("\"name\":");
+        quoted(out, &it.name);
+        out.push_str(&format!(",\"time\":{:?},\"duration\":{:?}", number(it.time), number(it.duration)));
+    });
+    out.push_str(&format!(",\"sounds\":{}}}", it.audio.as_ref().map_or(0, |it| it.len())));
+    unsafe { js::js_facts(out.as_ptr(), out.len()) };
 }
 
-/// What the file has that isn't drawn: 1 for expressions, whose properties keep the values that they
-/// have without them, and 2 for text.
+/// The bytes of a picture, or of a font. JS reads them where they are.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn left_out(player: *const Player) -> u32 {
-    let features = unsafe { (*player).animation.required_features.as_deref().unwrap_or(&[]) };
-    features.contains(&Feature::Expressions) as u32 + 2 * features.contains(&Feature::Text) as u32
+pub unsafe extern "C" fn data_at(player: *const Player, is_font: bool, index: u32) -> *const u8 {
+    unsafe { data_of(&(*player).animation, is_font, index).as_ptr() }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn picture_count(player: *const Player) -> u32 {
-    unsafe { (*player).animation.images.as_ref().map_or(0, |all| all.len() as u32) }
+pub unsafe extern "C" fn data_size(player: *const Player, is_font: bool, index: u32) -> u32 {
+    unsafe { data_of(&(*player).animation, is_font, index).len() as u32 }
 }
 
-/// A picture's bytes, as they are in the file. JS decodes them.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn picture_at(player: *const Player, index: u32) -> *const u8 {
-    unsafe { picture_bytes(&(*player).animation, index).as_ptr() }
+fn data_of(animation: &AnimationT, is_font: bool, index: u32) -> &[u8] {
+    let index = index as usize;
+    let data = if is_font {
+        animation.fonts.as_deref().and_then(|all| all.get(index)).and_then(|it| it.data.as_deref())
+    } else {
+        animation.images.as_deref().and_then(|all| all.get(index)).and_then(|it| it.data.as_deref())
+    };
+    data.unwrap_or(&[])
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn picture_size(player: *const Player, index: u32) -> u32 {
-    unsafe { picture_bytes(&(*player).animation, index).len() as u32 }
-}
-
-fn picture_bytes(animation: &AnimationT, index: u32) -> &[u8] {
-    let picture = animation.images.as_deref().and_then(|all| all.get(index as usize));
-    picture.and_then(|it| it.data.as_deref()).unwrap_or(&[])
-}
+// ─── Drawing ─────────────────────────────────────────────────────────────
 
 /// Gets the GPU ready, before any picture is added and anything is drawn.
 #[unsafe(no_mangle)]
@@ -108,15 +166,147 @@ pub unsafe extern "C" fn add_picture(player: *mut Player, index: u32, texture: u
     }
 }
 
-/// Draws a frame on the canvas, as large as fits.
+/// Forgets a picture, before another takes its place.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn draw(player: *mut Player, frame: f64) {
-    let Player { animation, renderer, .. } = unsafe { &mut *player };
-    let (width, height) = size();
-    if let Some(renderer) = renderer {
-        renderer.draw(&evaluate(&Frame::fitted(animation, width, height), frame));
+pub unsafe extern "C" fn drop_picture(player: *mut Player, index: u32) {
+    if let Some(renderer) = unsafe { &mut (*player).renderer } {
+        renderer.drop_picture(index as usize);
     }
 }
+
+/// Says how large a picture is drawn, for a file that doesn't.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn size_picture(player: *mut Player, index: u32, width: f64, height: f64) {
+    if let Some(it) = unsafe { (*player).animation.images.as_mut().and_then(|all| all.get_mut(index as usize)) } {
+        (it.width, it.height) = (width as f32, height as f32);
+    }
+}
+
+/// Puts the composition on the canvas at this scale and place.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn set_view(player: *mut Player, sx: f64, sy: f64, x: f64, y: f64) {
+    unsafe { (*player).base = Some(Affine::new(sx, 0.0, 0.0, sy, x, y)) };
+}
+
+/// Forgets what is kept between frames, since something that it was made from is new.
+#[unsafe(no_mangle)]
+pub extern "C" fn forget() {
+    crate::eval::forget();
+}
+
+/// Tells JS the parts of a stage for the file's slots. With `used`, frames are drawn on it from now on.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn open_stage(player: *mut Player, used: bool) {
+    let player = unsafe { &mut *player };
+    let stage = Stage::new(&player.animation);
+    if used {
+        player.stage = Some(stage);
+    }
+}
+
+/// Draws a frame on the canvas, or on the canvases of the stage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn draw(player: *mut Player, frame: f64) {
+    let Player { animation, renderer, base, stage, .. } = unsafe { &mut *player };
+    let (width, height) = size();
+    let Some(renderer) = renderer else { return };
+    let mut f = Frame::fitted(animation, width, height);
+    if let Some(base) = base {
+        f.base = *base;
+    }
+    crate::text::begin_frame();
+    let mut show = |scene: &Scene| {
+        for (i, texture, width, height) in crate::text::arrived() {
+            let index = animation.images.as_ref().map_or(0, |it| it.len()) + i;
+            renderer.drop_picture(index);
+            renderer.add_picture(index, Texture::from_js(texture, width, height));
+        }
+        renderer.draw(scene);
+    };
+    match stage {
+        Some(stage) => stage.draw(&f, frame, &mut show),
+        None => show(&evaluate(&f, frame)),
+    }
+}
+
+// ─── Values from outside ─────────────────────────────────────────────────
+
+/// A layer by its number: those of the main composition, and then each precomp's.
+fn layer_of(animation: &mut AnimationT, number: usize) -> Option<&mut LayerT> {
+    let inside = animation.precomps.iter_mut().flatten().flat_map(|it| it.layers.iter_mut().flatten());
+    animation.layers.iter_mut().flatten().chain(inside).nth(number)
+}
+
+/// Takes what JS put in a room.
+unsafe fn text_in(room: *mut Vec<u8>) -> String {
+    let bytes = *unsafe { Box::from_raw(room) };
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
+/// Puts everything back to what the file says.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn undrive(player: *mut Player) {
+    let player = unsafe { &mut *player };
+    driven::clear();
+    for (number, documents) in player.documents.drain(..) {
+        if let Some(LayerContentT::TextLayer(it)) = layer_of(&mut player.animation, number).map(|it| &mut it.content) {
+            it.documents = Some(documents);
+        }
+    }
+    crate::eval::forget();
+}
+
+/// Drives the property at a path. Returns its number, or -1 if it is nothing that is drawn.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn drive(player: *mut Player, layer: u32, path: *mut Vec<u8>, changes: bool) -> i32 {
+    let path = unsafe { text_in(path) };
+    let Some(it) = layer_of(unsafe { &mut (*player).animation }, layer as usize) else { return -1 };
+    driven::locate(it, &path).map_or(-1, |place| driven::add(it, layer, place, changes) as i32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn drive_numbers(number: u32, a: f64, b: f64, c: f64, d: f64) {
+    driven::set(number as usize, Value::Numbers([a, b, c, d]));
+}
+
+/// `room` has 64-bit floats: x, y and the two handles of each vertex.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn drive_path(number: u32, room: *mut Vec<u8>, closed: bool) {
+    let bytes = unsafe { Box::from_raw(room) };
+    driven::set(number as usize, Value::Path(from_flat(&floats(&bytes), closed)));
+}
+
+fn floats(bytes: &[u8]) -> Vec<f64> {
+    bytes.chunks_exact(8).map(|it| f64::from_le_bytes([it[0], it[1], it[2], it[3], it[4], it[5], it[6], it[7]])).collect()
+}
+
+/// Changes a document of a text layer. `numbers` has its size, how it is justified, its tracking,
+/// line height and baseline shift, its fill and stroke (red below 0 for none) and the stroke's width.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn set_document(player: *mut Player, layer: u32, index: u32, text: *mut Vec<u8>, font: *mut Vec<u8>, numbers: *mut Vec<u8>) {
+    let player = unsafe { &mut *player };
+    let (text, font, numbers) = unsafe { (text_in(text), text_in(font), floats(&Box::from_raw(numbers))) };
+    let number = layer as usize;
+    let Some(LayerContentT::TextLayer(it)) = layer_of(&mut player.animation, number).map(|it| &mut it.content) else { return };
+    let Some(documents) = &mut it.documents else { return };
+    if !player.documents.iter().any(|it| it.0 == number) {
+        player.documents.push((number, documents.clone()));
+    }
+    let (Some(it), 12) = (documents.get_mut(index as usize), numbers.len()) else { return };
+    let color = |at: usize| (numbers[at] >= 0.0).then(|| RgbaT { r: numbers[at] as f32, g: numbers[at + 1] as f32, b: numbers[at + 2] as f32, a: 1.0 });
+    it.text = Some(text);
+    it.font = Some(font);
+    it.size = numbers[0] as f32;
+    it.justify = TextJustify(numbers[1] as i8);
+    it.tracking = numbers[2] as f32;
+    it.line_height = numbers[3] as f32;
+    it.baseline_shift = numbers[4] as f32;
+    it.fill = color(5);
+    it.stroke = color(8);
+    it.stroke_width = numbers[11] as f32;
+}
+
+// ─── For measurements ────────────────────────────────────────────────────
 
 /// Works out a frame and, with `planned`, the passes that would draw it, for measurements that need
 /// no GPU. Returns how many nodes or passes there are.

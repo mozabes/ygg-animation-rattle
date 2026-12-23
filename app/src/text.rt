@@ -1,0 +1,611 @@
+//! Text layers. A document is laid out from the file's glyph outlines, and drawn like the shapes
+//! of a shape layer. A port of `src/player/text.ts`, function for function.
+//!
+//! A font whose outlines aren't in the file is the browser's to draw. JS then makes a picture of
+//! the text at the size and turn that it has on screen, and that is drawn like any other picture.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use crate::affine::Affine;
+use crate::eval::Still;
+use crate::format::*;
+use crate::geometry::*;
+use crate::kept::Kept;
+use crate::properties::*;
+use crate::scene::{Blend, Cap, Contour, Draw, FillRule as Rule, Join, Node, Paint, Shape, StrokeStyle};
+use crate::trig::{atan2, sin_cos};
+
+const DEG: f64 = std::f64::consts::PI / 180.0;
+
+mod js {
+    unsafe extern "C" {
+        /// Draws text in one of the browser's fonts, and returns the texture's number, or 0. The box
+        /// that it fills is put in the first four of `numbers`.
+        pub unsafe fn js_text(text: *const u8, size: usize, family: *const u8, family_size: usize, style: *const u8, style_size: usize, numbers: *mut f64) -> u32;
+    }
+}
+
+// ─── What a file has ─────────────────────────────────────────────────────
+
+struct Family {
+    family: String,
+    style: String,
+    ascent: f64,
+    /// Glyphs by character. Empty if the file has no outlines for the font.
+    glyphs: HashMap<char, usize>,
+}
+
+/// One character of a document.
+struct Placed {
+    /// Its place in `Animation.glyphs`, if there is an outline.
+    glyph: Option<usize>,
+    space: bool,
+    /// By what an animator counts: characters, those without spaces, words, lines.
+    counts: [usize; 4],
+}
+
+struct Laid {
+    lines: Vec<Vec<Placed>>,
+    totals: [usize; 4],
+}
+
+/// A picture of text in one of the browser's fonts.
+struct Picture {
+    document: usize,
+    world: Affine,
+    area: [f64; 4],
+    /// The frame, counted from the start, that it was last used in.
+    used: u64,
+}
+
+struct Texts {
+    fonts: Option<Rc<HashMap<String, Family>>>,
+    laid: Kept<Rc<Laid>>,
+    outlines: Kept<Rc<ShapePaths>>,
+    /// What each document looks like, or `None` if that changes from frame to frame.
+    still: Kept<Option<Rc<Still>>>,
+    pictures: Vec<Picture>,
+    /// New textures for the renderer: the picture's number, the texture's, and its size.
+    arrived: Vec<(usize, u32, u32, u32)>,
+    frames: u64,
+}
+
+thread_local! {
+    static TEXTS: RefCell<Texts> = const { RefCell::new(Texts {
+        fonts: None, laid: Kept::new(), outlines: Kept::new(), still: Kept::new(), pictures: Vec::new(), arrived: Vec::new(), frames: 0,
+    }) };
+}
+
+/// Lets go of all that was laid out. Pictures are drawn again, into the same places.
+pub fn forget() {
+    TEXTS.with(|it| {
+        let mut it = it.borrow_mut();
+        it.fonts = None;
+        it.laid.clear();
+        it.outlines.clear();
+        it.still.clear();
+        for picture in &mut it.pictures {
+            picture.document = 0;
+        }
+    });
+}
+
+fn fonts_of(anim: &AnimationT) -> Rc<HashMap<String, Family>> {
+    if let Some(known) = TEXTS.with(|it| it.borrow().fonts.clone()) {
+        return known;
+    }
+    let text = |it: &Option<String>| it.clone().unwrap_or_default();
+    let mut fonts = HashMap::new();
+    for font in anim.fonts.iter().flatten() {
+        let (family, style) = (text(&font.family), text(&font.style));
+        let mut glyphs = HashMap::new();
+        for (i, glyph) in anim.glyphs.iter().flatten().enumerate() {
+            let own = glyph.ch.as_deref().unwrap_or("");
+            let mut characters = own.chars();
+            if let (Some(ch), None, true) = (characters.next(), characters.next(), text(&glyph.family) == family && text(&glyph.style) == style) {
+                glyphs.insert(ch, i);
+            }
+        }
+        fonts.insert(text(&font.name), Family { family, style, ascent: font.ascent as f64, glyphs });
+    }
+    let made = Rc::new(fonts);
+    TEXTS.with(|it| it.borrow_mut().fonts = Some(made.clone()));
+    made
+}
+
+/// The document at a frame. Documents are hold keyframes.
+fn document_at(text: &TextLayerT, frame: f64) -> Option<&TextDocumentT> {
+    let all = text.documents.as_deref()?;
+    if all.len() > 1 {
+        moves();
+    }
+    all.iter().rev().find(|it| it.time as f64 <= frame).or(all.first())
+}
+
+fn name_of(document: &TextDocumentT) -> &str {
+    document.font.as_deref().unwrap_or("")
+}
+
+fn box_width(document: &TextDocumentT) -> Option<f64> {
+    document.box_size.as_ref()?.first().map(|it| *it as f64)
+}
+
+/// Whether the file has no outlines for a layer's font, so that the browser draws it.
+pub fn is_system(anim: &AnimationT, text: &TextLayerT, frame: f64) -> bool {
+    let Some(document) = document_at(text, frame) else { return false };
+    if document.text.as_deref().unwrap_or("").is_empty() {
+        return false;
+    }
+    fonts_of(anim).get(name_of(document)).is_some_and(|it| it.glyphs.is_empty())
+}
+
+// ─── Range selectors ─────────────────────────────────────────────────────
+
+fn shuffled(total: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..total).collect();
+    let mut a: u32 = 1;
+    let mut random = || {
+        a = a.wrapping_add(0x6d2b79f5);
+        let mut t = a;
+        t = (t ^ (t >> 15)).wrapping_mul(t | 1);
+        t ^= t.wrapping_add((t ^ (t >> 7)).wrapping_mul(t | 61));
+        (t ^ (t >> 14)) as f64 / 4294967296.0
+    };
+    for i in (1..total).rev() {
+        let j = (random() * (i + 1) as f64).floor() as usize;
+        order.swap(i, j);
+    }
+    order
+}
+
+/// How much of an animator reaches the unit at `index` (lottie-web's selector, with its curves).
+fn coverage(an: &TextAnimatorT, index: usize, total: usize, frame: f64) -> f64 {
+    let at = index as f64;
+    let divisor = if an.units == RangeUnits::Index { 1.0 } else { 100.0 / total.max(1) as f64 };
+    let scalar = |value: &ScalarValueT, fallback: f64| resolve_scalar(value, frame, fallback);
+    let offset = scalar(&an.range_offset, 0.0) / divisor;
+    let mut s = scalar(&an.range_start, 0.0) / divisor + offset;
+    let mut e = scalar(&an.range_end, 100.0) / divisor + offset;
+    if s > e {
+        (s, e) = (e, s);
+    }
+    let (low, high) = (scalar(&an.ease_low, 0.0), scalar(&an.ease_high, 0.0));
+    let (x1, y1) = if low > 0.0 { (low / 100.0, 0.0) } else { (0.0, -low / 100.0) };
+    let (x2, y2) = if high > 0.0 { (1.0 - high / 100.0, 1.0) } else { (1.0, 1.0 + high / 100.0) };
+    let ramp = || (0.5 / (e - s) + (at - s) / (e - s)).min(1.0).max(0.0);
+    let much = match an.shape {
+        RangeShape::RampUp if e == s => (at >= e) as u8 as f64,
+        RangeShape::RampUp => ramp(),
+        RangeShape::RampDown if e == s => (at < e) as u8 as f64,
+        RangeShape::RampDown => 1.0 - ramp(),
+        RangeShape::Triangle | RangeShape::Round | RangeShape::Smooth if e == s => 0.0,
+        RangeShape::Triangle => {
+            let it = ramp();
+            if it < 0.5 { it * 2.0 } else { 1.0 - 2.0 * (it - 0.5) }
+        }
+        RangeShape::Round => {
+            let whole = e - s;
+            let x = -whole / 2.0 + (at + 0.5 - s).max(0.0).min(whole);
+            let r = whole / 2.0;
+            (1.0 - (x * x) / (r * r)).max(0.0).sqrt()
+        }
+        RangeShape::Smooth => {
+            let i = (at + 0.5 - s).max(0.0).min(e - s);
+            let (_, cos) = sin_cos(std::f64::consts::PI + std::f64::consts::PI * 2.0 * i / (e - s));
+            (1.0 + cos) / 2.0
+        }
+        _ if at < s.floor() => 0.0,
+        _ if at - s < 0.0 => (e.min(1.0) - (s - at)).min(1.0).max(0.0),
+        _ => (e - at).min(1.0).max(0.0),
+    };
+    let mut much = solve_cubic_bezier(much, x1, y1, x2, y2);
+    let smooth = scalar(&an.smoothness, 100.0) * 0.01;
+    if smooth != 1.0 {
+        let smooth = if smooth == 0.0 { 1e-8 } else { smooth };
+        let threshold = 0.5 - smooth * 0.5;
+        much = if much < threshold { 0.0 } else { ((much - threshold) / smooth).min(1.0) };
+    }
+    much * (scalar(&an.amount, 100.0) / 100.0)
+}
+
+// ─── Layout ──────────────────────────────────────────────────────────────
+
+/// Lottie also breaks lines with U+0003.
+fn rows_of(text: &str) -> Vec<Vec<char>> {
+    let mut rows = vec![Vec::new()];
+    let mut last = ' ';
+    for ch in text.chars() {
+        if matches!(ch, '\r' | '\n' | '\u{3}') {
+            if !(ch == '\n' && last == '\r') {
+                rows.push(Vec::new());
+            }
+        } else if let Some(row) = rows.last_mut() {
+            row.push(ch);
+        }
+        last = ch;
+    }
+    rows
+}
+
+/// Breaks a line to fit a box, at the last space or else before the character.
+fn wrap(row: &[char], width: f64, advance: impl Fn(char) -> f64, tracking: f64) -> Vec<Vec<char>> {
+    let mut lines = Vec::new();
+    let (mut start, mut used, mut space, mut i) = (0, 0.0, None, 0);
+    while i < row.len() {
+        let ch = row[i];
+        if ch == ' ' {
+            space = Some(i);
+        }
+        let own = advance(ch);
+        // A character that is wider than the box gets a line of its own.
+        if used + own > width && ch != ' ' && i > start {
+            let cut = space.unwrap_or(i);
+            lines.push(row[start..cut].to_vec());
+            start = if space.is_some() { cut + 1 } else { cut };
+            i = start;
+            used = 0.0;
+            space = None;
+        } else {
+            used += own + tracking;
+            i += 1;
+        }
+    }
+    lines.push(row[start..].to_vec());
+    lines
+}
+
+fn lay_out(anim: &AnimationT, document: &TextDocumentT) -> Rc<Laid> {
+    if let Some(known) = TEXTS.with(|it| it.borrow().laid.get(document).cloned()) {
+        return known;
+    }
+    let fonts = fonts_of(anim);
+    let glyphs = fonts.get(name_of(document)).map(|it| &it.glyphs);
+    let glyph_of = |ch: char| glyphs.and_then(|it| it.get(&ch)).copied();
+    let glyphs = anim.glyphs.as_deref().unwrap_or(&[]);
+    let size = document.size as f64;
+    let mut rows = rows_of(document.text.as_deref().unwrap_or(""));
+    if let Some(width) = box_width(document) {
+        let advance = |ch: char| glyph_of(ch).map_or(0.0, |it| glyphs[it].advance as f64) * size / 100.0;
+        rows = rows.iter().flat_map(|row| wrap(row, width, advance, document.tracking as f64 / 1000.0 * size)).collect();
+    }
+    let mut totals = [0, 0, 0, rows.len()];
+    let mut lines = Vec::with_capacity(rows.len());
+    for (line, row) in rows.iter().enumerate() {
+        let mut in_word = false;
+        let mut placed = Vec::with_capacity(row.len());
+        for &ch in row {
+            let space = matches!(ch, ' ' | '\u{a0}' | '\t');
+            if !space && !in_word {
+                totals[2] += 1;
+            }
+            in_word = !space;
+            placed.push(Placed { glyph: glyph_of(ch), space, counts: [totals[0], totals[1], totals[2].max(1) - 1, line] });
+            totals[0] += 1;
+            totals[1] += !space as usize;
+        }
+        lines.push(placed);
+    }
+    let made = Rc::new(Laid { lines, totals });
+    TEXTS.with(|it| it.borrow_mut().laid.insert(document, made.clone()));
+    made
+}
+
+/// A glyph's outlines, which are made once, so that the renderer knows them again.
+fn outlines_of(glyph: &GlyphT) -> Rc<ShapePaths> {
+    if let Some(known) = TEXTS.with(|it| it.borrow().outlines.get(glyph).cloned()) {
+        return known;
+    }
+    let made: Rc<ShapePaths> = Rc::new(glyph.paths.iter().flatten().map(|it| from_flat(it.vertices.as_deref().unwrap_or(&[]), it.closed)).collect());
+    TEXTS.with(|it| it.borrow_mut().outlines.insert(glyph, made.clone()));
+    made
+}
+
+fn rgb(color: &Option<RgbaT>) -> Option<[f64; 3]> {
+    color.as_ref().map(|it| [it.r as f64, it.g as f64, it.b as f64])
+}
+
+fn mix(from: [f64; 3], to: [f64; 4], much: f64) -> [f64; 3] {
+    [0, 1, 2].map(|i| from[i] + (to[i] - from[i]) * much)
+}
+
+/// What a text layer draws, in its own space.
+pub fn shapes(anim: &AnimationT, layer: &LayerT, text: &TextLayerT, frame: f64) -> Rc<Still> {
+    let Some(document) = document_at(text, frame) else { return Rc::new(Still { nodes: Vec::new(), paints: 0 }) };
+    if let Some(Some(known)) = TEXTS.with(|it| it.borrow().still.get(document).cloned()) {
+        return known;
+    }
+    let (made, stays) = is_still(|| Rc::new(compose(anim, layer, text, document, frame)));
+    TEXTS.with(|it| it.borrow_mut().still.insert(document, if stays { Some(made.clone()) } else { None }));
+    made
+}
+
+fn compose(anim: &AnimationT, layer: &LayerT, text: &TextLayerT, document: &TextDocumentT, frame: f64) -> Still {
+    let laid = lay_out(anim, document);
+    let animators = text.animators.as_deref().unwrap_or(&[]);
+    let glyphs = anim.glyphs.as_deref().unwrap_or(&[]);
+    let size = document.size as f64;
+    let k = size / 100.0;
+    let track = document.tracking as f64 / 1000.0 * size;
+    let line_height = if document.line_height != 0.0 { document.line_height as f64 } else { size * 1.2 };
+    let counted = |an: &TextAnimatorT| (an.based_on.0 as usize).clamp(1, 4) - 1;
+    let total_of = |an: &TextAnimatorT| laid.totals[counted(an)].max(1);
+    // Randomized animators count in a shuffled order that never changes.
+    let orders: Vec<Option<Vec<usize>>> = animators.iter().map(|an| an.randomize.then(|| shuffled(total_of(an)))).collect();
+    let ascent = fonts_of(anim).get(name_of(document)).map_or(0.0, |it| it.ascent);
+    let in_box = box_width(document).map(|width| {
+        let at = |i: usize| document.box_position.as_ref().and_then(|it| it.get(i)).map_or(0.0, |it| *it as f64);
+        (at(0), at(1) + ascent * size / 100.0, width)
+    });
+    let follow = follow_of(layer, text, frame);
+    let is_left = !matches!(document.justify, TextJustify::Right | TextJustify::Center);
+    let align = if document.justify == TextJustify::Right { 1.0 } else if document.justify == TextJustify::Center { 0.5 } else { 0.0 };
+
+    // One list for each character that shows.
+    let mut drawn: Vec<Vec<Node>> = Vec::new();
+    let mut paints = 0;
+    for (row, line) in laid.lines.iter().enumerate() {
+        let effects: Vec<(Vec<f64>, f64)> = line.iter().map(|it| {
+            let mut extra = 0.0;
+            let much = animators.iter().zip(&orders).map(|(an, order)| {
+                let own = it.counts[counted(an)];
+                let index = order.as_ref().map_or(own, |order| order[own.min(order.len() - 1)]);
+                let much = coverage(an, index, total_of(an), frame);
+                extra += resolve_scalar(&an.tracking, frame, 0.0) / 1000.0 * size * much;
+                much
+            }).collect();
+            (much, extra)
+        }).collect();
+        let advance = |it: &Placed| it.glyph.map_or(0.0, |i| glyphs[i].advance as f64);
+        // Spaces at the end don't count toward a line's width.
+        let end = line.iter().rposition(|it| !it.space).map_or(0, |i| i + 1);
+        let mut width = 0.0;
+        for (i, it) in line[..end].iter().enumerate() {
+            if it.glyph.is_some() {
+                width += advance(it) * size / 100.0 + track + if i == 0 && is_left { 0.0 } else { effects[i].1 };
+            }
+        }
+        if end > 0 {
+            width -= track;
+        }
+        let mut x = match (&follow, in_box) {
+            (Some(path), _) => path.start + (path.length - width) * align,
+            (None, Some((left, _, whole))) => left + (whole - width) * align,
+            _ => -width * align,
+        };
+        let top = if follow.is_none() { in_box.map_or(0.0, |it| it.1) } else { 0.0 };
+        let y = top + row as f64 * line_height - document.baseline_shift as f64;
+
+        for (i, it) in line.iter().enumerate() {
+            let Some(index) = it.glyph else { continue };
+            let glyph = &glyphs[index];
+            // lottie-web skips a line's first character.
+            if !(i == 0 && is_left) {
+                x += effects[i].1;
+            }
+            let own = advance(it) * size / 100.0;
+            let (mut px, mut py, mut sx, mut sy, mut turn, mut opacity) = (x + own / 2.0, y, size, size, 0.0, 100.0);
+            let (mut ax, mut ay, mut skew, mut skew_axis) = (glyph.advance as f64 / 2.0, 0.0, 0.0, 0.0);
+            let (mut fill, mut stroke, mut stroke_width) = (rgb(&document.fill), rgb(&document.stroke), document.stroke_width as f64);
+            for (an, &much) in animators.iter().zip(&effects[i].0) {
+                if much == 0.0 {
+                    continue;
+                }
+                if let Some(t) = an.transform.as_deref() {
+                    let scalar = |value: &ScalarValueT, fallback: f64| resolve_scalar(value, frame, fallback);
+                    let p = resolve_vector(&t.position, frame, [0.0, 0.0]);
+                    px += p[0] * much;
+                    py += p[1] * much;
+                    let a = resolve_vector(&t.anchor, frame, [0.0, 0.0]);
+                    ax += a[0] / k * much;
+                    ay += a[1] / k * much;
+                    let s = resolve_vector(&t.scale, frame, [100.0, 100.0]);
+                    sx *= 1.0 - (1.0 - s[0] / 100.0) * much;
+                    sy *= 1.0 - (1.0 - s[1] / 100.0) * much;
+                    turn += scalar(&t.rotation, 0.0) * much;
+                    if is_set(&t.opacity) {
+                        // lottie-web's blend, with its quirk.
+                        opacity += (scalar(&t.opacity, 100.0) * much - opacity) * much;
+                    }
+                    skew += scalar(&t.skew, 0.0) * much;
+                    skew_axis = scalar(&t.skew_axis, 0.0);
+                }
+                if !matches!(an.fill_color, ColorValueT::NONE) {
+                    let to = resolve_color(&an.fill_color, frame);
+                    fill = fill.map(|from| mix(from, to, much));
+                }
+                if !matches!(an.stroke_color, ColorValueT::NONE) {
+                    let to = resolve_color(&an.stroke_color, frame);
+                    stroke = Some(stroke.map_or([to[0], to[1], to[2]], |from| mix(from, to, much)));
+                }
+                if is_set(&an.stroke_width) {
+                    stroke_width += (resolve_scalar(&an.stroke_width, frame, 0.0) - stroke_width) * much;
+                }
+            }
+            if let Some(path) = &follow {
+                // Force alignment spreads the characters' centers between the margins.
+                let at = if path.force && line.len() > 1 {
+                    let ends = (advance(&line[0]) + advance(&line[line.len() - 1])) * k * 0.5;
+                    path.start + own * 0.5 + (path.length - path.start - ends) * i as f64 / (line.len() - 1) as f64
+                } else {
+                    px
+                };
+                let (spot, angle) = path.at(at);
+                let angle = if path.perpendicular { angle } else { 0.0 };
+                let (sin, cos) = sin_cos(angle);
+                // What an animator moved the character sideways goes along the path.
+                (px, py) = (spot[0] - sin * py, spot[1] + cos * py);
+                turn += angle / DEG;
+            }
+            x += own + track;
+            let paths = outlines_of(glyph);
+            if paths.is_empty() || !(opacity > 0.0) {
+                continue;
+            }
+            let transform = Affine::IDENTITY.translate(px, py).rotate(turn * DEG).skew_from_axis(skew * DEG, skew_axis * DEG).scale(sx / 100.0, sy / 100.0).translate(-ax, -ay);
+            // A letter that is squeezed to nothing.
+            if transform.invert().is_none() {
+                continue;
+            }
+            let alpha = (opacity / 100.0).clamp(0.0, 1.0) as f32;
+            let node = |shape: Shape, color: [f64; 3]| {
+                let paint = Paint::Solid(color.map(|it| (it * 255.0).floor().clamp(0.0, 255.0) as u8));
+                Node::Draw(Draw { shape, transform, paint, alpha, blend: Blend::Normal })
+            };
+            let filled = fill.map(|color| node(Shape::Fill { contours: paths.clone(), rule: Rule::NonZero }, color));
+            let mut stroked = Vec::new();
+            if let (Some(color), true) = (stroke, stroke_width > 0.0) {
+                let style = StrokeStyle { width: stroke_width, cap: Cap::Butt, join: Join::Miter, miter_limit: Some(4.0), dash: None };
+                stroked = strokes_of(&paths).iter().map(|it| node(Shape::Stroke { contours: it.clone(), style: style.clone() }, color)).collect();
+            }
+            paints += filled.is_some() as usize + stroked.len();
+            // The file's lists have what is on top first.
+            let mut own = Vec::with_capacity(1 + stroked.len());
+            if document.stroke_over_fill {
+                own.extend(stroked);
+                own.extend(filled);
+            } else {
+                own.extend(filled);
+                own.extend(stroked);
+            }
+            drawn.push(own);
+        }
+    }
+    Still { nodes: drawn.into_iter().rev().flatten().collect(), paints }
+}
+
+/// Each contour is a path shape of its own, and those are stroked one by one, the last first.
+fn strokes_of(paths: &Rc<ShapePaths>) -> Vec<Rc<ShapePaths>> {
+    if paths.len() == 1 {
+        return vec![paths.clone()];
+    }
+    paths.iter().rev().map(|it| Rc::new(vec![it.clone()])).collect()
+}
+
+// ─── Text along a path ───────────────────────────────────────────────────
+
+struct Follow {
+    start: f64,
+    length: f64,
+    perpendicular: bool,
+    force: bool,
+    closed: bool,
+    segments: Vec<(Cubic, f64)>,
+}
+
+/// The mask that a text layer follows, measured at a frame.
+fn follow_of(layer: &LayerT, text: &TextLayerT, frame: f64) -> Option<Follow> {
+    let spec = text.path.as_deref()?;
+    let mask = layer.masks.as_deref()?.get(usize::try_from(spec.mask).ok()?)?;
+    let mut path: Contour = resolve_path(&mask.path, frame)?;
+    if segment_count(&path) < 1 {
+        return None;
+    }
+    if spec.reverse {
+        path.v.reverse();
+        path.i.reverse();
+        path.o.reverse();
+        std::mem::swap(&mut path.i, &mut path.o);
+    }
+    let segments: Vec<(Cubic, f64)> = (0..segment_count(&path)).map(|i| {
+        let it = segment_of(&path, i);
+        (it, cubic_length(&it))
+    }).collect();
+    Some(Follow {
+        start: resolve_scalar(&spec.first_margin, frame, 0.0),
+        length: segments.iter().map(|it| it.1).sum(),
+        perpendicular: spec.perpendicular,
+        force: spec.force_alignment,
+        closed: path.closed,
+        segments,
+    })
+}
+
+impl Follow {
+    /// The place and the direction at a distance along the path.
+    fn at(&self, distance: f64) -> (Pt, f64) {
+        // A closed path wraps. An open one goes straight on past either end.
+        let mut left = if self.closed && self.length > 0.0 { distance.rem_euclid(self.length) } else { distance };
+        let mut i = 0;
+        while i < self.segments.len() - 1 && left > self.segments[i].1 {
+            left -= self.segments[i].1;
+            i += 1;
+        }
+        let (curve, length) = &self.segments[i];
+        let inside = left.min(*length).max(0.0);
+        let t = if *length != 0.0 { cubic_t_at_length(curve, inside, *length) } else { 0.0 };
+        let [x, y] = cubic_point(curve, t);
+        let (a, b) = (cubic_point(curve, (t - 0.001).max(0.0)), cubic_point(curve, (t + 0.001).min(1.0)));
+        let angle = atan2(b[1] - a[1], b[0] - a[0]);
+        let (sin, cos) = sin_cos(angle);
+        let past = left - inside;
+        ([x + cos * past, y + sin * past], angle)
+    }
+}
+
+// ─── The browser's fonts ─────────────────────────────────────────────────
+
+/// To call before each frame, so that pictures that are no longer used can be used again.
+pub fn begin_frame() {
+    TEXTS.with(|it| it.borrow_mut().frames += 1);
+}
+
+/// The textures that came since the last call.
+pub fn arrived() -> Vec<(usize, u32, u32, u32)> {
+    TEXTS.with(|it| std::mem::take(&mut it.borrow_mut().arrived))
+}
+
+/// A picture of the layer's text at `world`, as large as a surface of `size` can show.
+pub fn system(anim: &AnimationT, text: &TextLayerT, frame: f64, world: Affine, size: (u32, u32), alpha: f64, blend: Blend) -> Option<Node> {
+    // The picture depends on where it is, and not only on the file.
+    moves();
+    let document = document_at(text, frame)?;
+    let place = document as *const TextDocumentT as usize;
+    let first = anim.images.as_ref().map_or(0, |it| it.len());
+    let draw = |i: usize, [x, y, w, h]: [f64; 4]| {
+        Some(Node::Draw(Draw { shape: Shape::Image { index: first + i, w, h }, transform: Affine::IDENTITY.translate(x, y), paint: Paint::Solid([0; 3]), alpha: alpha as f32, blend }))
+    };
+    let known = TEXTS.with(|it| {
+        let mut it = it.borrow_mut();
+        let now = it.frames;
+        let i = it.pictures.iter().position(|it| it.document == place && it.world == world)?;
+        it.pictures[i].used = now;
+        Some((i, it.pictures[i].area))
+    });
+    if let Some((i, area)) = known {
+        return if area[2] > 0.0 { draw(i, area) } else { None };
+    }
+    let fonts = fonts_of(anim);
+    let font = fonts.get(name_of(document))?;
+    let color = |it: &Option<RgbaT>| it.as_ref().map_or([-1.0; 3], |it| [it.r as f64, it.g as f64, it.b as f64]);
+    let (fill, stroke) = (color(&document.fill), color(&document.stroke));
+    let at = |all: &Option<Vec<f32>>, i: usize| all.as_ref().and_then(|it| it.get(i)).map_or(0.0, |it| *it as f64);
+    let mut numbers = [
+        document.size as f64, document.justify.0 as f64, document.tracking as f64, document.line_height as f64, document.baseline_shift as f64,
+        box_width(document).unwrap_or(-1.0), at(&document.box_position, 0), at(&document.box_position, 1), font.ascent,
+        fill[0], fill[1], fill[2], stroke[0], stroke[1], stroke[2], document.stroke_width as f64, document.stroke_over_fill as u8 as f64,
+        world.a, world.b, world.c, world.d, world.e, world.f, size.0 as f64, size.1 as f64,
+    ];
+    let words = document.text.as_deref().unwrap_or("");
+    let texture = unsafe {
+        js::js_text(words.as_ptr(), words.len(), font.family.as_ptr(), font.family.len(), font.style.as_ptr(), font.style.len(), numbers.as_mut_ptr())
+    };
+    let area = if texture == 0 { [0.0; 4] } else { [numbers[0], numbers[1], numbers[2], numbers[3]] };
+    let i = TEXTS.with(|it| {
+        let mut it = it.borrow_mut();
+        let now = it.frames;
+        let made = Picture { document: place, world, area, used: now };
+        // One that wasn't in this frame or the last.
+        let i = it.pictures.iter().position(|it| it.used + 1 < now).unwrap_or(it.pictures.len());
+        if i == it.pictures.len() {
+            it.pictures.push(made);
+        } else {
+            it.pictures[i] = made;
+        }
+        if texture != 0 {
+            it.arrived.push((i, texture, area[2] as u32, area[3] as u32));
+        }
+        i
+    });
+    if texture == 0 { None } else { draw(i, area) }
+}

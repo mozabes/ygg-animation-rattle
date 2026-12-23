@@ -1,0 +1,186 @@
+//! Values that come from outside the file: from its expressions, which JS runs, and from the page's
+//! overrides. A property is known by its address in the animation, and what it is driven to takes
+//! the place of its keyframes wherever it is looked up (`properties.rt`).
+//!
+//! JS is asked for a layer's values just before that layer is worked out, since a precomp may be in
+//! a frame twice, at two times.
+
+use std::cell::{Cell, RefCell};
+use crate::format::*;
+use crate::kept::Kept;
+use crate::scene::Contour;
+
+mod js {
+    unsafe extern "C" {
+        /// Works out the values of a layer at a frame, and gives each to `drive_numbers` or `drive_path`.
+        pub safe fn js_values(layer: u32, frame: f64);
+    }
+}
+
+#[derive(Clone)]
+pub enum Value {
+    /// Nothing yet, so the keyframes count.
+    Missing,
+    Numbers([f64; 4]),
+    Path(Contour),
+}
+
+struct Driven {
+    /// The number of each layer that has values which change, and the frame they were last asked for.
+    layers: Kept<(u32, f64)>,
+    /// Where each driven property is, by the number that JS has for it.
+    places: Vec<usize>,
+    /// A value, and whether it can change from one frame to the next.
+    values: Kept<(Value, bool)>,
+}
+
+thread_local! {
+    static ANY: Cell<bool> = const { Cell::new(false) };
+    static DRIVEN: RefCell<Driven> = const { RefCell::new(Driven { layers: Kept::new(), places: Vec::new(), values: Kept::new() }) };
+}
+
+/// Lets go of all of it.
+pub fn clear() {
+    ANY.with(|it| it.set(false));
+    DRIVEN.with(|it| {
+        let mut it = it.borrow_mut();
+        it.layers.clear();
+        it.places.clear();
+        it.values.clear();
+    });
+}
+
+/// Drives the property at an address, and returns its number.
+pub fn add(layer: &LayerT, number: u32, place: usize, changes: bool) -> usize {
+    ANY.with(|it| it.set(true));
+    DRIVEN.with(|it| {
+        let mut it = it.borrow_mut();
+        if changes {
+            it.layers.insert(layer, (number, f64::NAN));
+        }
+        it.values.insert(place as *const u8, (Value::Missing, changes));
+        it.places.push(place);
+        it.places.len() - 1
+    })
+}
+
+pub fn set(number: usize, value: Value) {
+    DRIVEN.with(|it| {
+        let mut it = it.borrow_mut();
+        let Some(&place) = it.places.get(number) else { return };
+        let changes = it.values.get(place as *const u8).is_some_and(|it| it.1);
+        it.values.insert(place as *const u8, (value, changes));
+    })
+}
+
+/// Makes sure that a layer's values are those of this frame.
+pub fn prepare(layer: &LayerT, frame: f64) {
+    if !ANY.with(|it| it.get()) {
+        return;
+    }
+    let number = DRIVEN.with(|it| {
+        let mut it = it.borrow_mut();
+        let (number, last) = *it.layers.get(layer)?;
+        if last == frame {
+            return None;
+        }
+        it.layers.insert(layer, (number, frame));
+        Some(number)
+    });
+    // JS calls back into this module, so nothing may be borrowed here.
+    if let Some(number) = number {
+        js::js_values(number, frame);
+    }
+}
+
+/// What a property is driven to, if it is.
+pub fn value_of<T>(of: &T) -> Option<Value> {
+    if !ANY.with(|it| it.get()) {
+        return None;
+    }
+    let (value, changes) = DRIVEN.with(|it| it.borrow().values.get(of as *const T).cloned())?;
+    if changes {
+        crate::properties::moves();
+    }
+    if matches!(value, Value::Missing) { None } else { Some(value) }
+}
+
+pub fn numbers_of<T>(of: &T) -> Option<[f64; 4]> {
+    match value_of(of) {
+        Some(Value::Numbers(it)) => Some(it),
+        _ => None,
+    }
+}
+
+// ─── Finding a property by its path ──────────────────────────────────────
+
+fn pick<'a, T>(all: Option<&'a [T]>, by: &str, name: impl Fn(&T) -> Option<&str>) -> Option<&'a T> {
+    let all = all?;
+    match by.strip_prefix('#') {
+        Some(number) => all.get(number.parse::<usize>().ok()?),
+        None => all.iter().find(|it| name(it) == Some(by)),
+    }
+}
+
+/// The address of the property that a path names on a layer (`bindings.ts` `locate`). Those that
+/// aren't drawn, such as an effect's, are only for the expressions in JS, and give `None`.
+pub fn locate(layer: &LayerT, path: &str) -> Option<usize> {
+    if path == "timeRemap" {
+        let LayerContentT::PrecompLayer(it) = &layer.content else { return None };
+        return it.property(path);
+    }
+    if let Some(name) = path.strip_prefix("camera.") {
+        let LayerContentT::CameraLayer(it) = &layer.content else { return None };
+        return it.property(name);
+    }
+    if let Some(name) = path.strip_prefix("transform.") {
+        return layer.transform.as_ref()?.property(name);
+    }
+    let (head, rest) = path.split_once('.')?;
+    let mut parts = head.split('/');
+    match parts.next()? {
+        "shapes" => {
+            let LayerContentT::ShapeLayer(it) = &layer.content else { return None };
+            let mut list = it.shapes.as_deref();
+            let mut found = None;
+            for part in parts {
+                let shape = pick(list, part, |it| it.name.as_deref())?;
+                list = match &shape.item {
+                    ShapeItemT::GroupShape(it) => it.shapes.as_deref(),
+                    _ => None,
+                };
+                found = Some(shape);
+            }
+            in_shape(&found?.item, rest)
+        }
+        "masks" => pick(layer.masks.as_deref(), parts.next()?, |it| it.name.as_deref())?.property(rest),
+        "filters" => match &pick(layer.filters.as_deref(), parts.next()?, |_| None)?.item {
+            FilterItemT::GaussianBlurFilter(it) => it.property(rest),
+            FilterItemT::DropShadowFilter(it) => it.property(rest),
+            FilterItemT::NONE => None,
+        },
+        _ => None,
+    }
+}
+
+fn in_shape(item: &ShapeItemT, rest: &str) -> Option<usize> {
+    if let Some(name) = rest.strip_prefix("transform.") {
+        let transform = match item {
+            ShapeItemT::GroupShape(it) => &it.transform,
+            ShapeItemT::RepeaterShape(it) => &it.transform,
+            ShapeItemT::TransformShape(it) => &it.transform,
+            _ => return None,
+        };
+        return transform.as_ref()?.property(name);
+    }
+    if let Some(dash) = rest.strip_prefix("dashes/") {
+        let dashes = match item {
+            ShapeItemT::StrokeShape(it) => &it.dashes,
+            ShapeItemT::GradientStrokeShape(it) => &it.dashes,
+            _ => return None,
+        };
+        let (number, name) = dash.split_once('.')?;
+        return pick(dashes.as_deref(), number, |_| None)?.property(name);
+    }
+    item.property(rest)
+}

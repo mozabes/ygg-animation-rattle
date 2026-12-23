@@ -14,8 +14,6 @@ const AVERAGE = 0.7;
 /** The two that differ in edges, since WebGPU has 4 samples a pixel. The Rust runtime's limits. */
 const KNOWN = { "alpha-matte": 0.5, gradients: 2.5 };
 const KNOWN_AVERAGE = { gradients: 1.5 };
-/** What isn't drawn yet, and says so. */
-const REFUSED = ["f-box-text", "f-text-path"];
 const names = readdirSync(join(HERE, "../ygg-animation/golden")).filter((it) => it.endsWith("-0.png")).map((it) => it.slice(0, -6)).sort();
 
 let its;
@@ -66,10 +64,6 @@ after(() => its.close());
 for (const name of names) {
   test(name, async () => {
     its.problems.length = 0;
-    if (REFUSED.includes(name)) {
-      await assert.rejects(its.page.evaluate((it) => window.compare(it), name), /needs a feature/);
-      return;
-    }
     const results = await its.page.evaluate((it) => window.compare(it), name);
     const limit = KNOWN[name] ?? LIMIT;
     const bad = results.flatMap((it, k) => (it.percent > limit || it.average > (KNOWN_AVERAGE[name] ?? AVERAGE) ? [`frame ${k}: ${it.percent.toFixed(3)}%, ${it.average.toFixed(2)} on average`] : []));

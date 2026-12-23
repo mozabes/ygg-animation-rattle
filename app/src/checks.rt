@@ -4,6 +4,7 @@
 
 mod affine;
 mod boolean;
+mod driven;
 mod eval;
 mod format;
 mod geometry;
@@ -19,6 +20,7 @@ mod read;
 mod scene;
 mod space;
 mod space3;
+mod text;
 mod trig;
 
 use boolean::BooleanOp;

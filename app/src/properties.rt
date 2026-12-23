@@ -8,6 +8,7 @@ use std::cell::Cell;
 use crate::geometry::{cubic_length, cubic_point, cubic_t_at_length, from_flat, Cubic};
 use crate::format::*;
 use crate::scene::Contour;
+use crate::driven::{self, Value};
 
 // ─── Cubic bezier easing ─────────────────────────────────────────────────
 
@@ -91,6 +92,11 @@ thread_local! {
     static MOVES: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Says that what is being made can be another in the next frame.
+pub fn moves() {
+    MOVES.with(|it| it.set(true));
+}
+
 /// Does something, and says whether it is the same in every frame.
 pub fn is_still<T>(make: impl FnOnce() -> T) -> (T, bool) {
     let before = MOVES.with(|it| it.replace(false));
@@ -131,7 +137,15 @@ fn locate<T: Keyed>(kfs: &[T], frame: f64) -> (usize, f64) {
 
 // ─── Scalars ─────────────────────────────────────────────────────────────
 
+/// Whether the file or something from outside gives a number a value.
+pub fn is_set(value: &ScalarValueT) -> bool {
+    !matches!(value, ScalarValueT::NONE) || driven::numbers_of(value).is_some()
+}
+
 pub fn resolve_scalar(value: &ScalarValueT, frame: f64, fallback: f64) -> f64 {
+    if let Some([v, ..]) = driven::numbers_of(value) {
+        return v;
+    }
     match value {
         ScalarValueT::StaticScalar(s) => s.value as f64,
         ScalarValueT::AnimatedScalar(a) => {
@@ -161,6 +175,9 @@ fn motion_cubic(a: &VectorKeyframeT, b: &VectorKeyframeT) -> Cubic {
 }
 
 pub fn resolve_vector(value: &VectorValueT, frame: f64, fallback: [f64; 2]) -> [f64; 2] {
+    if let Some([x, y, ..]) = driven::numbers_of(value) {
+        return [x, y];
+    }
     match value {
         VectorValueT::StaticVector(v) => [v.x as f64, v.y as f64],
         VectorValueT::AnimatedVector(a) => {
@@ -193,6 +210,10 @@ pub fn resolve_vector(value: &VectorValueT, frame: f64, fallback: [f64; 2]) -> [
 /// Direction of travel just before / after `frame`, for auto-orient (lottie-web samples 0.01
 /// frames apart).
 pub fn motion_angle(value: &VectorValueT, frame: f64) -> Option<f64> {
+    // As in the TypeScript player, only keyframes have a direction.
+    if driven::numbers_of(value).is_some() {
+        return None;
+    }
     let VectorValueT::AnimatedVector(a) = value else { return None };
     let kfs = a.keyframes.as_deref().unwrap_or(&[]);
     if kfs.len() < 2 {
@@ -218,6 +239,9 @@ pub fn motion_angle(value: &VectorValueT, frame: f64) -> Option<f64> {
 // ─── Colors ──────────────────────────────────────────────────────────────
 
 pub fn resolve_color(value: &ColorValueT, frame: f64) -> [f64; 4] {
+    if let Some(color) = driven::numbers_of(value) {
+        return color;
+    }
     match value {
         ColorValueT::StaticColor(c) => [c.r as f64, c.g as f64, c.b as f64, c.a as f64],
         ColorValueT::AnimatedColor(a) => {
@@ -243,6 +267,9 @@ pub fn resolve_color(value: &ColorValueT, frame: f64) -> [f64; 4] {
 
 /// The contour a path value has at `frame`; `None` when there is none.
 pub fn resolve_path(value: &PathValueT, frame: f64) -> Option<Contour> {
+    if let Some(Value::Path(path)) = driven::value_of(value) {
+        return Some(path);
+    }
     match value {
         PathValueT::StaticPath(sp) => Some(from_flat(sp.vertices.as_deref().unwrap_or(&[]), sp.closed)),
         PathValueT::AnimatedPath(a) => {

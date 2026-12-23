@@ -1,11 +1,49 @@
 {
   "name": "ygg-animation-rattle",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0",
+  "description": "Plays ygg-animation files (.yggab) with WebGPU, from a wasm module written in Rattle. The same API as ygg-animation.",
+  "license": "MIT",
   "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts",
+      "import": "./dist/react.js"
+    },
+    "./element": {
+      "types": "./dist/element.d.ts",
+      "import": "./dist/element.js"
+    },
+    "./player.wasm": "./dist/player.wasm"
+  },
+  "files": [
+    "dist",
+    "!dist/low.js*"
+  ],
+  "sideEffects": [
+    "./dist/element.js"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mozabes/ygg-animation-rattle.git"
+  },
+  "keywords": [
+    "animation",
+    "vector",
+    "lottie",
+    "webgpu",
+    "wasm",
+    "rattle",
+    "ygga"
+  ],
   "scripts": {
-    "dev": "npm run rattle && npm run stress && vite",
-    "build": "npm run rattle && npm run stress && tsc --noEmit && vite build",
+    "dev": "npm run build && npm run stress && vite",
+    "build": "npm run rattle && npm run package",
     "generate": "node --experimental-strip-types --no-warnings scripts/generate.ts",
     "rattle": "npm --prefix ../ygg-rattle-wasm run -s build -- $PWD/app/src/main.rt $PWD/public/player.wasm --with bytes=$PWD/bytes/src/lib.rt --with tiny_skia_path=$PWD/stroke/src/lib.rt",
     "bench": "node scripts/bench.mjs",
@@ -14,19 +52,38 @@
     "prove": "npm --prefix ../ygg-rattle-wasm run -s prove -- $PWD/bytes",
     "break": "node scripts/break.mjs",
     "oracle": "cargo build --release --manifest-path oracle/Cargo.toml",
-    "test": "npm run rattle && npm run checks && npm run oracle && node --experimental-strip-types --no-warnings --test test/*.test.*",
-    "checks": "npm --prefix ../ygg-rattle-wasm run -s build -- $PWD/app/src/checks.rt $PWD/build/checks.wasm --with bytes=$PWD/bytes/src/lib.rt --with tiny_skia_path=$PWD/stroke/src/lib.rt"
+    "test": "npm run build && npm run checks && npm run oracle && node --experimental-strip-types --no-warnings --test test/*.test.*",
+    "checks": "npm --prefix ../ygg-rattle-wasm run -s build -- $PWD/app/src/checks.rt $PWD/build/checks.wasm --with bytes=$PWD/bytes/src/lib.rt --with tiny_skia_path=$PWD/stroke/src/lib.rt",
+    "package": "tsc --noEmit -p tsconfig.lib.json && node scripts/package.mjs",
+    "page": "npm run build && npm run stress && tsc --noEmit && vite build",
+    "prepublishOnly": "npm test"
   },
   "dependencies": {
-    "@mozabes/ygg-ui": "file:../ygg-ui/mozabes-ygg-ui-1.10.0.tgz",
-    "react": "^19.2.0",
-    "react-dom": "^19.2.0"
+    "flatbuffers": "^25.9.23"
+  },
+  "peerDependencies": {
+    "react": "^18.0.0 || ^19.0.0",
+    "react-dom": "^18.0.0 || ^19.0.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    },
+    "react-dom": {
+      "optional": true
+    }
   },
   "devDependencies": {
+    "@mozabes/ygg-ui": "file:../ygg-ui/mozabes-ygg-ui-1.10.0.tgz",
     "@types/node": "^22.0.0",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "@vitejs/plugin-react": "^4.3.0",
+    "esbuild": "^0.25.12",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "rollup": "^4.71.1",
+    "rollup-plugin-dts": "^6.5.1",
     "typescript": "^5.6.0",
     "vite": "^6.0.0"
   }

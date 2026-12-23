@@ -4,7 +4,7 @@ import { createPlayer, loadModule } from '../web/player.js';
 
 const module = loadModule(`${import.meta.env.BASE_URL}player.wasm`);
 
-export interface Facts { width: number; height: number; frameRate: number; inPoint: number; outPoint: number; leftOut: string[] }
+export interface Facts { width: number; height: number; frameRate: number; inPoint: number; outPoint: number }
 /** Milliseconds a frame that each player's own code takes. What the GPU does after isn't in it. */
 export interface Times { rattle?: number; typescript?: number }
 export interface Which { rattle: boolean; typescript: boolean }
@@ -20,7 +20,7 @@ export async function openPair(mine: HTMLCanvasElement, other: HTMLCanvasElement
     second.destroy();
     throw error;
   }
-  const { width, height, frameRate, inPoint, outPoint, leftOut } = player;
+  const { width, height, frameRate, inPoint, outPoint } = player;
   const spent = { rattle: 0, typescript: 0 };
   const frames = { rattle: 0, typescript: 0 };
   const timed = (which: keyof Which, work: () => void) => {
@@ -31,7 +31,7 @@ export async function openPair(mine: HTMLCanvasElement, other: HTMLCanvasElement
   };
   let last = inPoint;
   return {
-    facts: { width, height, frameRate, inPoint, outPoint, leftOut } satisfies Facts,
+    facts: { width, height, frameRate, inPoint, outPoint } satisfies Facts,
     /** Draws the frame in the players that are asked for. The others do no work. */
     draw(frame: number, which: Which) {
       const size = [mine.clientWidth, mine.clientHeight].map((it) => Math.max(1, Math.round(it * devicePixelRatio)));

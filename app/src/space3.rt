@@ -92,7 +92,7 @@ pub fn camera_at(camera: &CameraLayerT, transform: Option<&TransformT>, parents:
     let c = read(transform, frame);
     let zoom = resolve_scalar(&camera.zoom, frame, width * 50.0 / 36.0).max(1e-3);
     let mut look = IDENTITY4;
-    if !matches!(camera.look_at, VectorValueT::NONE) {
+    if !matches!(camera.look_at, VectorValueT::NONE) || crate::driven::numbers_of(&camera.look_at).is_some() {
         let at = resolve_vector(&camera.look_at, frame, [0.0, 0.0]);
         let d = [c.p[0] - at[0], c.p[1] - at[1], c.p[2] - resolve_scalar(&camera.look_at_z, frame, 0.0)];
         let mag = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();

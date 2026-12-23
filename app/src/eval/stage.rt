@@ -1,0 +1,262 @@
+//! Slots: places in the layer stack that the page fills with its own content. A composition is cut
+//! at each slot, and at each precomp that has one inside. What is drawn between two cuts goes to a
+//! canvas of its own, a slot gets a box, and such a precomp a group with its own canvases and boxes.
+//! JS makes those elements and puts them where this says. A port of `src/player/stage.ts`.
+//!
+//! The camera can change which 3D layers are in front, so each frame deals the layers out again.
+
+use super::*;
+
+mod js {
+    unsafe extern "C" {
+        /// A part of the stage, the lowest first. Parts are numbered as they come, and `parent` is a group's number, or -1.
+        pub unsafe fn js_part(kind: u32, parent: i32, name: *const u8, name_size: usize, path: *const u8, path_size: usize, width: f64, height: f64, blend: u32);
+        /// What is drawn next goes on this part's canvas.
+        pub safe fn js_run(part: u32, shown: bool, order: i32);
+        /// Where a slot or a group is in this frame. What `numbers` has is up to the kind of part.
+        pub unsafe fn js_place(part: u32, shown: bool, order: i32, opacity: f64, numbers: *const f64, count: usize);
+    }
+}
+
+enum Kind {
+    /// What is drawn after this many cuts of the composition, and before the next.
+    Run { gap: usize },
+    /// The rest have their layer's place in the composition.
+    Slot { layer: usize },
+    Gpu { layer: usize },
+    Group { layer: usize, precomp: usize, inside: Parts },
+}
+
+struct Part {
+    number: u32,
+    kind: Kind,
+}
+
+struct Parts {
+    list: Vec<Part>,
+    /// Whether the cuts can change places with what is around them.
+    sorts: bool,
+}
+
+pub struct Stage {
+    parts: Parts,
+}
+
+const DEEPEST: u32 = 32;
+
+fn precomp_of(layer: &LayerT) -> Option<usize> {
+    match &layer.content {
+        LayerContentT::PrecompLayer(it) => usize::try_from(it.precomp).ok(),
+        _ => None,
+    }
+}
+
+fn layers_in(anim: &AnimationT, precomp: usize) -> &[LayerT] {
+    anim.precomps.as_deref().and_then(|it| it.get(precomp)).and_then(|it| it.layers.as_deref()).unwrap_or(&[])
+}
+
+/// Whether the stack is cut at a layer. A matte source is never shown, and so nothing in it is.
+fn cuts(anim: &AnimationT, layer: &LayerT) -> bool {
+    fn has_slot(anim: &AnimationT, layer: &LayerT, seen: &mut Vec<usize>) -> bool {
+        if matches!(layer.content, LayerContentT::SlotLayer(_)) {
+            return true;
+        }
+        let Some(precomp) = precomp_of(layer).filter(|it| !seen.contains(it)) else { return false };
+        seen.push(precomp);
+        let found = layers_in(anim, precomp).iter().any(|it| has_slot(anim, it, seen));
+        seen.pop();
+        found
+    }
+    !layer.is_matte_source && has_slot(anim, layer, &mut Vec::new())
+}
+
+fn draws(layer: &LayerT) -> bool {
+    !ignored_by_depth(layer) && !matches!(layer.content, LayerContentT::SlotLayer(_))
+}
+
+fn key_of(layer: &LayerT) -> String {
+    let key = slot_key(layer);
+    if key.is_empty() { format!("#{}", layer.index) } else { key.to_string() }
+}
+
+struct Builder<'a> {
+    anim: &'a AnimationT,
+    count: u32,
+}
+
+impl Builder<'_> {
+    fn tell(&mut self, kind: u32, parent: i32, name: &str, path: &str, size: (f64, f64), blend: u32) -> u32 {
+        unsafe { js::js_part(kind, parent, name.as_ptr(), name.len(), path.as_ptr(), path.len(), size.0, size.1, blend) };
+        self.count += 1;
+        self.count - 1
+    }
+
+    fn build(&mut self, layers: &[LayerT], parent: i32, prefix: &str, depth: u32) -> Parts {
+        let anim = self.anim;
+        // The top layer is the first in a file.
+        let at: Vec<usize> = (0..layers.len()).rev().filter(|&i| depth <= DEEPEST && cuts(anim, &layers[i])).collect();
+        // The runs of 3D layers with a cut among them.
+        let (mut sorted, mut run): (Vec<Vec<usize>>, Vec<usize>) = (Vec::new(), Vec::new());
+        for (i, layer) in layers.iter().enumerate() {
+            if ignored_by_depth(layer) {
+                continue;
+            }
+            if layer.three_d {
+                run.push(i);
+            } else {
+                sorted.push(std::mem::take(&mut run));
+            }
+        }
+        sorted.push(run);
+        sorted.retain(|run| run.len() > 1 && run.iter().any(|&i| cuts(anim, &layers[i])));
+        // Whether anything could ever be drawn between two cuts.
+        let is_used = |gap: usize| {
+            let below = if gap == 0 { layers.len() } else { at[gap - 1] };
+            let above = at.get(gap).map_or(-1, |it| *it as i64);
+            layers[(above + 1) as usize..below].iter().any(draws)
+                || sorted.iter().any(|run| run[0] <= below && run[run.len() - 1] as i64 >= above && run.iter().any(|&i| draws(&layers[i])))
+        };
+        let mut list = Vec::new();
+        for gap in 0..=at.len() {
+            if is_used(gap) {
+                list.push(Part { number: self.tell(0, parent, "", "", (0.0, 0.0), 0), kind: Kind::Run { gap } });
+            }
+            let Some(&place) = at.get(gap) else { break };
+            let layer = &layers[place];
+            let path = format!("{prefix}{}", key_of(layer));
+            list.push(match &layer.content {
+                LayerContentT::SlotLayer(slot) => {
+                    let is_gpu = slot.kind == SlotKind::Gpu;
+                    let own = format!("{prefix}{}", slot_key(layer));
+                    let number = self.tell(if is_gpu { 2 } else { 1 }, parent, slot_key(layer), &own, (slot.width as f64, slot.height as f64), 0);
+                    Part { number, kind: if is_gpu { Kind::Gpu { layer: place } } else { Kind::Slot { layer: place } } }
+                }
+                _ => {
+                    let number = self.tell(3, parent, "", &path, (0.0, 0.0), layer.blend_mode.0 as u32);
+                    let precomp = precomp_of(layer).unwrap_or(0);
+                    let inside = self.build(layers_in(anim, precomp), number as i32, &format!("{path}/"), depth + 1);
+                    Part { number, kind: Kind::Group { layer: place, precomp, inside } }
+                }
+            });
+        }
+        Parts { list, sorts: !sorted.is_empty() }
+    }
+}
+
+/// How a composition's nodes get to the picture: they are flat, and then warped by a matrix.
+struct Warp {
+    width: u32,
+    height: u32,
+    matrix: Mat3,
+}
+
+impl Stage {
+    /// Tells JS which parts there are.
+    pub fn new(anim: &AnimationT) -> Stage {
+        Stage { parts: Builder { anim, count: 0 }.build(anim.layers.as_deref().unwrap_or(&[]), -1, "", 0) }
+    }
+
+    /// Places every part, and draws each canvas's scene right after JS was told which it is.
+    pub fn draw(&self, f: &Frame<'_>, frame: f64, draw: &mut dyn FnMut(&Scene)) {
+        let ev = Eval { anim: f.anim, width: f.width, height: f.height };
+        let root = Inside { base: f.base, size: (f.anim.width as f64, f.anim.height as f64), path: String::new(), to_picture: IDENTITY3, outer: None, camera: None };
+        ev.place(&self.parts, &comp_of(root, f.anim.layers.as_deref().unwrap_or(&[]), frame), None, (f.width, f.height), draw);
+    }
+}
+
+impl<'a> Eval<'a> {
+    /// `size` is the picture's. This evaluator's own is that of the flat surface, if there is a warp.
+    fn place(&self, parts: &Parts, comp: &Comp<'a>, warp: Option<&Warp>, size: (u32, u32), draw: &mut dyn FnMut(&Scene)) {
+        let mut dealt: Vec<Vec<&'a LayerT>> = vec![Vec::new()];
+        let mut passed: Vec<(usize, i32)> = Vec::new();
+        for layer in paint_order(comp) {
+            let place = comp.place(layer);
+            let is_cut = parts.list.iter().any(|it| match &it.kind {
+                Kind::Run { .. } => false,
+                Kind::Slot { layer } | Kind::Gpu { layer } | Kind::Group { layer, .. } => *layer == place,
+            });
+            if is_cut {
+                passed.push((place, dealt.len() as i32 - 1));
+                dealt.push(Vec::new());
+            } else if let Some(last) = dealt.last_mut() {
+                last.push(layer);
+            }
+        }
+        let order_of = |place: usize| match passed.iter().find(|it| it.0 == place) {
+            _ if !parts.sorts => -1,
+            Some((_, gap)) => 2 * gap + 1,
+            None => 1,
+        };
+        for part in &parts.list {
+            let (place, content) = match &part.kind {
+                Kind::Run { gap } => {
+                    let layers = dealt.get(*gap).map_or(&[][..], |it| &it[..]);
+                    let mut nodes = Vec::new();
+                    for layer in layers {
+                        self.render_layer(&mut nodes, comp, layer, 1.0, false);
+                    }
+                    if let (Some(warp), false) = (warp, nodes.is_empty()) {
+                        nodes = vec![Node::Plane(Box::new(sc::Plane { width: warp.width, height: warp.height, matrix: warp.matrix, body: nodes }))];
+                    }
+                    js::js_run(part.number, !parts.sorts || !layers.is_empty(), if parts.sorts { 2 * *gap as i32 } else { -1 });
+                    draw(&Scene { width: size.0, height: size.1, nodes });
+                    continue;
+                }
+                Kind::Slot { layer } | Kind::Gpu { layer } | Kind::Group { layer, .. } => (*layer, &comp.layers[*layer].content),
+            };
+            let layer = &comp.layers[place];
+            driven::prepare(layer, comp.frame);
+            let (on_surface, on_picture, model, camera) = placement(comp, layer);
+            let matrix = warp.map_or(on_picture, |it| mul3(&it.matrix, &on_surface));
+            let opacity = opacity_of(layer.transform.as_deref(), comp.frame).clamp(0.0, 1.0);
+            let mut shown = showing(layer, comp.frame) && opacity > 0.0;
+            let tell = |shown: bool, numbers: &[f64]| unsafe { js::js_place(part.number, shown, order_of(place), opacity, numbers.as_ptr(), numbers.len()) };
+            match (&part.kind, content) {
+                (Kind::Slot { .. }, LayerContentT::SlotLayer(slot)) => {
+                    // A box that is turned wholly behind the viewer doesn't show.
+                    shown &= !project_rect(&matrix, 0.0, 0.0, slot.width as f64, slot.height as f64).is_empty();
+                    match affine_of(&matrix, 4.0 * (self.anim.width as f64).max(self.anim.height as f64)) {
+                        Some(m) => tell(shown, &[m.a, m.b, m.c, m.d, m.e, m.f]),
+                        None => tell(shown, &matrix),
+                    }
+                }
+                (Kind::Gpu { .. }, _) => {
+                    let mut numbers = vec![comp.frame];
+                    numbers.extend(model);
+                    if let Some(it) = camera {
+                        numbers.extend(it.view);
+                        numbers.extend([it.zoom, it.cx, it.cy]);
+                    }
+                    tell(shown, &numbers);
+                }
+                (Kind::Group { precomp, inside, .. }, LayerContentT::PrecompLayer(it)) => {
+                    let mut clip = Vec::new();
+                    if it.clip_width > 0.0 && it.clip_height > 0.0 {
+                        clip = project_rect(&matrix, 0.0, 0.0, it.clip_width as f64, it.clip_height as f64);
+                        if clip.is_empty() {
+                            clip.push([0.0, 0.0]);
+                        }
+                    }
+                    tell(shown, clip.as_flattened());
+                    if shown {
+                        let to_picture = |base| Inside { base, size: self.comp_size(it), path: String::new(), to_picture: IDENTITY3, outer: Some(model), camera };
+                        let (layers, time) = (layers_in(self.anim, *precomp), inner_frame(self.anim, layer, it, comp.frame));
+                        // One that is only moved, turned and scaled is drawn straight into the picture.
+                        let direct = if warp.is_none() { affine_of(&matrix, reach_of(comp)) } else { None };
+                        if let Some(base) = direct {
+                            self.place(inside, &comp_of(to_picture(base), layers, time), None, size, draw);
+                            continue;
+                        }
+                        let (w, h) = self.comp_size(it);
+                        let scale = magnification(&matrix, 0.0, 0.0, w, h).clamp(1.0 / 16.0, 8.0).min(size.0 as f64 / w).min(size.1 as f64 / h);
+                        let side = |v: f64, most: u32| ((v * scale).ceil() as u32).clamp(1, most);
+                        let warp = Warp { width: side(w, size.0), height: side(h, size.1), matrix: mul3(&matrix, &[1.0 / scale, 0.0, 0.0, 0.0, 1.0 / scale, 0.0, 0.0, 0.0, 1.0]) };
+                        let flat = Eval { anim: self.anim, width: warp.width, height: warp.height };
+                        flat.place(inside, &comp_of(to_picture(Affine::IDENTITY.scale(scale, scale)), layers, time), Some(&warp), size, draw);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}

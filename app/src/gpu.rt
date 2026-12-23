@@ -148,6 +148,16 @@ impl Renderer {
         self.sizes[index].levels += 1;
     }
 
+    /// Forgets a picture and its smaller copies.
+    pub fn drop_picture(&mut self, index: usize) {
+        while self.pictures.len() <= index {
+            self.pictures.push(Vec::new());
+            self.sizes.push(PictureSize::default());
+        }
+        self.pictures[index].clear();
+        self.sizes[index] = PictureSize::default();
+    }
+
     pub fn draw(&mut self, scene: &Scene) {
         self.drop_unused();
         let root = self.plan.frame(scene, &self.sizes);

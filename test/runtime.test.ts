@@ -1,4 +1,5 @@
-// The reader and the evaluator give what the Rust runtime's do. Neither needs a GPU.
+// The reader and the evaluator give what the Rust runtime's do. Neither needs a GPU. The Rust runtime
+// has no text: it leaves it out, or refuses the file. The golden and "beside" tests are about that.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
@@ -8,6 +9,7 @@ import { open, SAMPLES } from "./player.ts";
 
 const ORACLE = join(import.meta.dirname, "../oracle/target/release/oracle");
 const oracle = (...args: string[]) => execFileSync(ORACLE, args, { encoding: "utf8", maxBuffer: 1 << 30 });
+const WITH_TEXT = ["real/banner.yggab"];
 const files = readdirSync(SAMPLES, { recursive: true, encoding: "utf8" }).filter((it) => it.endsWith(".yggab")).sort();
 
 /** Ten frames across the animation, some of them between two whole ones. */
@@ -33,10 +35,12 @@ for (const name of files) {
     const at = frames(animation);
     const theirs = oracle("scene", path, ...at).trimEnd().split("\n");
     if (theirs.length === 1) {
-      assert.equal(player.problem, theirs[0]);
+      assert.match(theirs[0], /needs a feature.*shaping/);
+      assert.equal(player.problem, "");
       return;
     }
     assert.ok(player.animation() === animation, "reads as another animation");
+    if (WITH_TEXT.includes(name)) return;
     at.forEach((frame, i) => {
       const most = difference(player.scene(Number(frame)), theirs[i]);
       assert.ok(most !== null && most < 1e-6, `frame ${frame} differs: ${most ?? "another structure"}`);
