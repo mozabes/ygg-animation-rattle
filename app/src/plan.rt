@@ -8,9 +8,13 @@
 //!
 //! A clip or a plain mask needs no surface. It marks its pixels with one of the stencil's high bits,
 //! and what is inside it is drawn only there, with fewer of the low bits to count with.
+//!
+//! A surface is only as large as what is on it, and has a place in the picture. A layer that is
+//! finished waits like a shape does, so that its parent's pass can go on.
 
 use crate::affine::Affine;
 use crate::outline::Outline;
+use crate::reach::{Area, reach_of};
 use crate::scene::*;
 use std::collections::HashMap;
 
@@ -22,6 +26,8 @@ const RAMP_KEPT: usize = 1024;
 pub const BLOCK: usize = 64;
 /// A sigma less than this many pixels blurs nothing.
 const SHARP: f32 = 0.05;
+/// The most pixels that layers may take while they wait, in whole pictures.
+const MOST_HELD: usize = 6;
 /// The most room that a mask's blur gets on each side.
 const MOST_PAD: f32 = 1024.0;
 
@@ -40,6 +46,9 @@ pub enum Fill {
     ClipCount,
     ClipSet,
     ClipCut,
+    /// The bit is flipped inside the outline, and then the count that is left is taken away.
+    ClipFlip,
+    ClipTidy,
     /// The outline where the bit is set, and then the bit only stays there.
     MeetCount,
     ClipMeet,
@@ -48,7 +57,7 @@ pub enum Fill {
     /// Clears the pixels outside the only clip, and takes it away.
     Erase,
 }
-pub const FILLS: usize = 12;
+pub const FILLS: usize = 14;
 
 /// How one surface goes on another.
 #[derive(Clone, Copy, PartialEq)]
@@ -60,17 +69,24 @@ pub enum Put {
     Either,
     /// Takes the place of what is there, by a blend mode that the shader works out.
     Blend,
-    /// Through a perspective matrix.
-    Warp,
     Blur,
 }
 
+/// A part of a pass.
+#[derive(Clone, Copy)]
 pub struct Run {
-    pub fill: Fill,
+    pub what: What,
     /// How many clips are around it.
     pub depth: usize,
-    pub first: u32,
-    pub count: u32,
+}
+
+#[derive(Clone, Copy)]
+pub enum What {
+    Shapes { fill: Fill, first: u32, count: u32 },
+    /// A layer that is finished, as it is or through a perspective matrix. `params` is a block.
+    Layer { warps: bool, from: usize, params: usize },
+    /// A picture's `corners` start at this vertex.
+    Picture { picture: usize, level: usize, params: usize, first: u32 },
 }
 
 /// Pixels of a tile's side, as a power of two. Shapes that share no tile can't overlap.
@@ -114,16 +130,17 @@ struct Turns {
 
 impl Turns {
     /// Gives each shape its turn, and returns the last one.
-    fn assign(&mut self, size: (u32, u32)) -> u32 {
-        let (wide, high) = ((size.0 >> TILE) as usize + 1, (size.1 >> TILE) as usize + 1);
+    fn assign(&mut self, area: Area) -> u32 {
+        let (wide, high) = ((area.w >> TILE) as usize + 1, (area.h >> TILE) as usize + 1);
+        let (left, top) = (area.x as f32, area.y as f32);
         self.tiles.clear();
         self.tiles.resize(wide * high, 0);
         let mut last = 0;
         for it in &mut self.waiting {
             // A pixel more on each side, as the box that covers it has.
             let tile = |at: f32, most: usize| ((at.max(0.0) as usize) >> TILE).min(most - 1);
-            let (x0, x1) = (tile(it.bounds[0] - 1.0, wide), tile(it.bounds[2] + 1.0, wide));
-            let (y0, y1) = (tile(it.bounds[1] - 1.0, high), tile(it.bounds[3] + 1.0, high));
+            let (x0, x1) = (tile(it.bounds[0] - left - 1.0, wide), tile(it.bounds[2] - left + 1.0, wide));
+            let (y0, y1) = (tile(it.bounds[1] - top - 1.0, high), tile(it.bounds[3] - top + 1.0, high));
             let mut below = 0;
             for y in y0..=y1 {
                 for &turn in &self.tiles[y * wide + x0..=y * wide + x1] {
@@ -142,11 +159,9 @@ impl Turns {
 
 pub enum Step {
     Clear { on: usize },
-    Fill { on: usize, clear: bool, runs: (usize, usize) },
+    Draw { on: usize, clear: bool, runs: (usize, usize) },
     /// `params` is a block, and `backdrop` another surface that the shader reads.
     Put { put: Put, on: usize, clear: bool, from: usize, backdrop: Option<usize>, params: usize },
-    /// A picture's `corners` start at this vertex.
-    Picture { on: usize, clear: bool, picture: usize, level: usize, params: usize, first: u32 },
     Copy { from: usize, to: usize },
 }
 
@@ -155,11 +170,24 @@ pub struct Surface {
     pub size: (u32, u32),
     /// Only copied to, and never drawn on.
     pub is_copy: bool,
+    /// Where it is in the picture now.
+    area: Area,
     taken: bool,
-    /// Whether this frame has used it.
-    used: bool,
+    /// How many frames ago it was last used.
+    idle: u32,
     /// Whether it still has to be cleared.
     fresh: bool,
+}
+/// Surfaces are kept this many frames without use, since a layer that moves needs other sizes.
+const IDLE: u32 = 30;
+
+/// What waits for the pass of one surface.
+#[derive(Default)]
+struct Waits {
+    runs: Vec<Run>,
+    /// The surfaces that those runs read.
+    held: Vec<usize>,
+    pixels: usize,
 }
 
 /// How wide a picture is, and how many times it has been halved.
@@ -175,7 +203,7 @@ pub struct Plan {
     /// A place, and the number of the shape in `shapes`.
     pub vertices: Vec<[u32; 3]>,
     /// What `fill.wgsl` calls `Draw`.
-    pub shapes: Vec<[f32; 20]>,
+    pub shapes: Vec<[f32; 24]>,
     pub params: Vec<[f32; BLOCK]>,
     /// A place, and where it is in the picture.
     pub corners: Vec<[f32; 4]>,
@@ -184,12 +212,15 @@ pub struct Plan {
     pub ramps: Vec<u8>,
     pub ramps_sent: usize,
     ramp_of: HashMap<Vec<u32>, usize>,
-    size: (u32, u32),
+    /// The whole picture's size, and the part of it that is being drawn.
+    whole: (u32, u32),
+    area: Area,
     outline: Outline,
     /// Empty, except between two passes.
     turns: Turns,
-    /// The runs from here on wait for their pass.
-    laid: usize,
+    waits: Waits,
+    /// What a layer's opacity leaves of the only thing on it.
+    alpha: f32,
     /// What the clips that are open each leave, as boxes.
     clips: Vec<[f32; 4]>,
 }
@@ -204,18 +235,17 @@ impl Plan {
     pub fn new() -> Plan {
         Plan {
             steps: Vec::new(), runs: Vec::new(), vertices: Vec::new(), shapes: Vec::new(), params: Vec::new(), corners: Vec::new(),
-            surfaces: Vec::new(), ramps: Vec::new(), ramps_sent: 0, ramp_of: HashMap::new(), size: (0, 0), outline: Outline::new(),
-            turns: Turns { waiting: Vec::new(), tiles: Vec::new(), loose: Vec::new() }, laid: 0, clips: Vec::new(),
+            surfaces: Vec::new(), ramps: Vec::new(), ramps_sent: 0, ramp_of: HashMap::new(), whole: (0, 0), area: Area::default(), outline: Outline::new(),
+            turns: Turns { waiting: Vec::new(), tiles: Vec::new(), loose: Vec::new() }, waits: Waits::default(), alpha: 1.0, clips: Vec::new(),
         }
     }
 
-    /// Plans a frame, and returns the surface that it ends up on. Surfaces that the last frame
-    /// didn't use are dropped, so their numbers change here and only here.
+    /// Plans a frame, and returns the surface that it ends up on. Surfaces that had no use for a
+    /// while are dropped, so their numbers change here and only here.
     pub fn frame(&mut self, scene: &Scene, pictures: &[PictureSize]) -> usize {
         self.outline.start_frame();
         self.steps.clear();
         self.runs.clear();
-        self.laid = 0;
         self.vertices.clear();
         self.shapes.clear();
         self.params.clear();
@@ -226,39 +256,59 @@ impl Plan {
             self.ramps_sent = 0;
         }
         for it in &mut self.surfaces {
-            it.used = false;
+            it.idle += 1;
             it.taken = false;
         }
-        self.size = (scene.width.max(1), scene.height.max(1));
+        self.whole = (scene.width.max(1), scene.height.max(1));
+        self.area = Area { x: 0, y: 0, w: self.whole.0, h: self.whole.1 };
         let root = self.take();
         self.nodes(root, &scene.nodes, pictures);
         self.read(root);
         root
     }
 
-    /// Which surfaces to keep for the next frame.
-    pub fn used(&self, surface: usize) -> bool {
-        self.surfaces[surface].used
+    /// Whether to keep a surface for the next frame.
+    pub fn keeps(&self, surface: usize) -> bool {
+        self.surfaces[surface].idle < IDLE
     }
 
     // ─── Surfaces ────────────────────────────────────────────────────────
 
-    fn take_kind(&mut self, is_copy: bool) -> usize {
-        let found = self.surfaces.iter().position(|it| !it.taken && it.size == self.size && it.is_copy == is_copy);
+    fn take_of(&mut self, size: (u32, u32), is_copy: bool) -> usize {
+        let found = self.surfaces.iter().position(|it| !it.taken && it.size == size && it.is_copy == is_copy);
         let i = found.unwrap_or_else(|| {
-            self.surfaces.push(Surface { size: self.size, is_copy, taken: false, used: false, fresh: false });
+            self.surfaces.push(Surface { size, is_copy, area: self.area, taken: false, idle: 0, fresh: false });
             self.surfaces.len() - 1
         });
         let it = &mut self.surfaces[i];
         it.taken = true;
-        it.used = true;
+        it.idle = 0;
         it.fresh = true;
+        it.area = self.area;
         i
     }
 
-    /// An empty surface.
+    /// An empty surface for `area`.
     fn take(&mut self) -> usize {
-        self.take_kind(false)
+        self.take_of((self.area.w, self.area.h), false)
+    }
+
+    /// Makes a part of the picture `area`, a little larger so that there are few sizes. Returns false if it is empty.
+    fn enter_area(&mut self, [x0, y0, x1, y1]: [f64; 4]) -> bool {
+        if !(x0 < x1 && y0 < y1) {
+            return false;
+        }
+        let side = |from: f64, to: f64, whole: u32| {
+            let need = (to.ceil() - from.floor()) as u32;
+            let mut size = 64;
+            while size < need {
+                // 64, 96, 128, 192, 256, 384...
+                size = if size.is_power_of_two() { size / 2 * 3 } else { size / 3 * 4 };
+            }
+            if size > whole && need <= whole { whole } else { size }
+        };
+        self.area = Area { x: x0.floor() as i32, y: y0.floor() as i32, w: side(x0, x1, self.whole.0), h: side(y0, y1, self.whole.1) };
+        true
     }
 
     fn give_back(&mut self, surface: usize) {
@@ -287,92 +337,212 @@ impl Plan {
     /// The same, but some of it may still wait for a pass.
     fn lay_nodes(&mut self, on: usize, nodes: &[Node], pictures: &[PictureSize]) {
         for node in nodes {
-            if let Node::Draw(d) = node {
-                if d.blend == Blend::Normal && !matches!(d.shape, Shape::Image { .. }) {
-                    self.shape(d);
-                    continue;
-                }
-            }
             match node {
-                Node::Slot(_) => continue,
+                Node::Draw(d) if d.blend == Blend::Normal => self.draw(d, pictures),
+                Node::Draw(d) => {
+                    if let Some((own, ())) = self.apart(reach_of(node), |it, own| {
+                        it.draw(d, pictures);
+                        it.flush(own);
+                    }) {
+                        self.blend(on, own, 1.0, d.blend);
+                    }
+                }
                 Node::Clip(c) => {
                     // It may keep all, as the one around a whole composition does.
                     if self.keeps_all(c) && c.body.iter().all(is_plain) {
                         self.lay_nodes(on, &c.body, pictures);
-                        continue;
-                    }
-                    if fits(&c.body, self.clips.len() + 1) {
+                    } else if self.clips.len() < DEEPEST && c.body.iter().all(is_plain) {
                         if self.enter(Marks::Outline(&c.contours, &c.transform)) {
                             self.lay_nodes(on, &c.body, pictures);
                             self.leave();
                         }
-                        continue;
+                    } else if let Some((own, ())) = self.apart(reach_of(node), |it, own| {
+                        it.lay_nodes(own, &c.body, pictures);
+                        it.keep_inside(own, Marks::Outline(&c.contours, &c.transform));
+                        it.flush(own);
+                    }) {
+                        self.layer(on, own, 1.0);
                     }
                 }
-                Node::Isolated(it) if is_whole(it) => {
-                    if it.masks.is_empty() {
-                        if it.body.iter().all(is_plain) {
-                            self.lay_nodes(on, &it.body, pictures);
-                            continue;
-                        }
-                    } else if marks(&it.masks) && fits(&it.body, self.clips.len() + 1) {
-                        if self.enter(Marks::Masks(&it.masks)) {
-                            self.lay_nodes(on, &it.body, pictures);
-                            self.leave();
-                        }
-                        continue;
-                    }
-                }
-                _ => {}
-            }
-            self.flush(on);
-            match node {
-                Node::Draw(d) if d.blend != Blend::Normal => {
-                    let own = self.take();
-                    if let Shape::Image { index, w, h } = d.shape {
-                        self.picture(own, d, index, w, h, pictures);
-                    } else {
-                        self.shape(d);
-                        self.flush(own);
-                    }
-                    self.composite(on, own, 1.0, d.blend, 0.0);
-                    self.give_back(own);
-                }
-                Node::Draw(d) => {
-                    if let Shape::Image { index, w, h } = d.shape {
-                        self.picture(on, d, index, w, h, pictures);
-                    }
-                }
-                Node::Clip(c) => {
-                    let own = self.take();
-                    self.lay_nodes(own, &c.body, pictures);
-                    self.keep_inside(own, Marks::Outline(&c.contours, &c.transform));
-                    self.flush(own);
-                    self.composite(on, own, 1.0, Blend::Normal, 0.0);
-                    self.give_back(own);
-                }
-                Node::Isolated(it) => self.isolated(on, it, pictures),
+                Node::Isolated(it) => self.isolated(on, node, it, pictures),
                 Node::Plane(plane) => {
-                    let own = self.take();
-                    self.nodes(own, &plane.body, pictures);
-                    let m = &plane.matrix;
-                    let mut params = [0.0f32; BLOCK];
-                    for i in 0..3 {
-                        for j in 0..3 {
-                            params[4 * i + j] = m[3 * j + i] as f32;
+                    // The flat picture is at the top left of a surface of its own.
+                    let flat = [0.0, 0.0, plane.width as f64, plane.height as f64];
+                    if let Some((own, ())) = self.apart_anywhere(flat, |it, own| it.nodes(own, &plane.body, pictures)) {
+                        self.read(own);
+                        let mut params = [0.0f32; BLOCK];
+                        let (m, area) = (&plane.matrix, self.area);
+                        for i in 0..3 {
+                            // Moved to where this surface is.
+                            params[4 * i] = (m[i] - area.x as f64 * m[6 + i]) as f32;
+                            params[4 * i + 1] = (m[3 + i] - area.y as f64 * m[6 + i]) as f32;
+                            params[4 * i + 2] = m[6 + i] as f32;
                         }
+                        let (w, h) = self.surfaces[own].size;
+                        for (i, it) in [area.w, area.h, plane.width, plane.height, w, h].into_iter().enumerate() {
+                            params[12 + i] = it as f32;
+                        }
+                        self.hold(on, own, true, params);
                     }
-                    params[12] = self.size.0 as f32;
-                    params[13] = self.size.1 as f32;
-                    params[14] = plane.width as f32;
-                    params[15] = plane.height as f32;
-                    self.pass(Put::Warp, on, own, None, params);
-                    self.give_back(own);
                 }
                 // The page's own content goes there, and it isn't drawn here.
                 Node::Slot(_) => {}
             }
         }
+    }
+
+    /// Draws something on a surface of its own, as large as `reach` and what shows of it here.
+    /// Returns that, or `None` if nothing would show.
+    fn apart<T>(&mut self, reach: [f64; 4], draw: impl FnOnce(&mut Plan, usize) -> T) -> Option<(usize, T)> {
+        let around = self.area.edges();
+        self.apart_anywhere(meet(reach, around), draw)
+    }
+
+    fn apart_anywhere<T>(&mut self, reach: [f64; 4], draw: impl FnOnce(&mut Plan, usize) -> T) -> Option<(usize, T)> {
+        self.lay();
+        let area = self.area;
+        if !self.enter_area(reach) {
+            return None;
+        }
+        let own = self.take();
+        // What waits for the surface below goes on waiting.
+        let (waits, clips) = (std::mem::take(&mut self.waits), std::mem::take(&mut self.clips));
+        let alpha = std::mem::replace(&mut self.alpha, 1.0);
+        let made = draw(self, own);
+        self.waits = waits;
+        self.clips = clips;
+        self.alpha = alpha;
+        self.area = area;
+        Some((own, made))
+    }
+
+    fn isolated(&mut self, on: usize, node: &Node, it: &Isolated, pictures: &[PictureSize]) {
+        let opacity = it.opacity.clamp(0.0, 1.0);
+        let is_simple = it.blend == Blend::Normal && it.filters.is_empty() && it.matte.is_none() && marks(&it.masks) && it.body.iter().all(is_plain);
+        // One paint can take the layer's opacity itself. More of them could overlap.
+        if is_simple && (opacity == 1.0 || matches!(it.body[..], [Node::Draw(_)])) && (it.masks.is_empty() || self.clips.len() < DEEPEST) {
+            if !it.masks.is_empty() && !self.enter(Marks::Masks(&it.masks)) {
+                return;
+            }
+            let alpha = self.alpha;
+            self.alpha *= opacity;
+            self.lay_nodes(on, &it.body, pictures);
+            self.alpha = alpha;
+            if !it.masks.is_empty() {
+                self.leave();
+            }
+            return;
+        }
+        // Filters take in what is just outside this surface.
+        let spread = it.filters.iter().map(|it| it.reach()).sum::<f32>().ceil() as f64;
+        let [x0, y0, x1, y1] = self.area.edges();
+        let around = [x0 - spread, y0 - spread, x1 + spread, y1 + spread];
+        let Some((first, last)) = self.apart_anywhere(meet(reach_of(node), around), |plan, own| plan.alone(own, it, pictures)) else { return };
+        let _ = first;
+        if it.blend == Blend::Normal {
+            self.layer(on, last, opacity);
+        } else {
+            self.blend(on, last, opacity, it.blend);
+        }
+    }
+
+    /// A layer by itself: what is in it, then its masks, filters and matte. Returns where it ends up.
+    fn alone(&mut self, mut own: usize, it: &Isolated, pictures: &[PictureSize]) -> usize {
+        self.lay_nodes(own, &it.body, pictures);
+        if !it.masks.is_empty() && marks(&it.masks) {
+            self.keep_inside(own, Marks::Masks(&it.masks));
+        }
+        self.flush(own);
+        if !it.masks.is_empty() && !marks(&it.masks) {
+            self.masks(own, &it.masks);
+        }
+        for filter in &it.filters {
+            own = self.filter(own, filter);
+        }
+        if let Some(matte) = &it.matte {
+            let source = self.take();
+            self.nodes(source, &matte.source, pictures);
+            let (put, luma, inverted) = match matte.kind {
+                MatteKind::Alpha => (Put::Inside, 0.0, 0.0),
+                MatteKind::InvertedAlpha => (Put::Outside, 0.0, 0.0),
+                MatteKind::Luma => (Put::Inside, 1.0, 0.0),
+                MatteKind::InvertedLuma => (Put::Inside, 1.0, 1.0),
+            };
+            self.put(put, own, source, [1.0, luma, inverted]);
+            self.give_back(source);
+        }
+        own
+    }
+
+    /// Masks that are soft, or let some of the layer through.
+    fn masks(&mut self, own: usize, masks: &[Mask]) {
+        let how = |mask: &Mask| match mask.mode {
+            MaskMode::Add => Put::Over,
+            MaskMode::Subtract => Put::Outside,
+            MaskMode::Intersect => Put::Inside,
+            MaskMode::Difference => Put::Either,
+        };
+        let numbers = |mask: &Mask| [mask.opacity.clamp(0.0, 1.0), 0.0, mask.inverted as u32 as f32];
+        // If each mask only takes away from what the ones before it left, the layer itself can lose that.
+        if masks[0].mode != MaskMode::Difference && masks[1..].iter().all(|it| matches!(it.mode, MaskMode::Subtract | MaskMode::Intersect)) {
+            for mask in masks {
+                let one = self.coverage(mask);
+                self.put(if mask.mode == MaskMode::Subtract { Put::Outside } else { Put::Inside }, own, one, numbers(mask));
+                self.give_back(one);
+            }
+            return;
+        }
+        let all = self.take();
+        if matches!(masks[0].mode, MaskMode::Subtract | MaskMode::Intersect) {
+            self.outline.clear();
+            self.whole_outline();
+            self.white(all);
+        }
+        for mask in masks {
+            let one = self.coverage(mask);
+            self.put(how(mask), all, one, numbers(mask));
+            self.give_back(one);
+        }
+        self.put(Put::Inside, own, all, [1.0, 0.0, 0.0]);
+        self.give_back(all);
+    }
+
+    /// What one mask covers.
+    fn coverage(&mut self, mask: &Mask) -> usize {
+        let m = &mask.transform;
+        let sigma = (mask.feather * (m.a * m.d - m.b * m.c).abs().sqrt() / 4.0) as f32;
+        // A blurred edge takes in what is just outside.
+        let pad = if sigma > SHARP { (sigma * 3.0).ceil().min(MOST_PAD) as f64 } else { 0.0 };
+        let area = self.area;
+        let [x0, y0, x1, y1] = area.edges();
+        if pad > 0.0 {
+            self.enter_area([x0 - pad, y0 - pad, x1 + pad, y1 + pad]);
+        }
+        let mut one = self.take();
+        if let Some(c) = &mask.contour {
+            let outline = std::slice::from_ref(c);
+            // To grow or shrink it, its outline is added or taken away as a stroke of twice the width.
+            let style = edge_style(mask);
+            self.outline.clear();
+            self.outline.fill(outline, m);
+            if mask.expansion > 0.0 {
+                self.outline.stroke(outline, &style, m);
+            }
+            self.white(one);
+            if mask.expansion < 0.0 {
+                let edge = self.take();
+                self.outline.clear();
+                self.outline.stroke(outline, &style, m);
+                self.white(edge);
+                self.put(Put::Outside, one, edge, [1.0, 0.0, 0.0]);
+                self.give_back(edge);
+            }
+            if pad > 0.0 {
+                one = self.filter(one, &Filter::Blur { sx: sigma, sy: sigma });
+            }
+        }
+        self.area = area;
+        one
     }
 
     // ─── Clips in the stencil ────────────────────────────────────────────
@@ -390,11 +560,19 @@ impl Plan {
         let ([x0, y0], [x1, y1]) = (m.apply(v[0][0], v[0][1]), m.apply(v[2][0], v[2][1]));
         // Rounding may leave an edge a little inside.
         const NEAR: f64 = 1e-3;
-        is_box && x0.min(x1) <= NEAR && y0.min(y1) <= NEAR && x0.max(x1) >= self.size.0 as f64 - NEAR && y0.max(y1) >= self.size.1 as f64 - NEAR
+        let [left, top, right, bottom] = self.area.edges();
+        is_box && x0.min(x1) <= left + NEAR && y0.min(y1) <= top + NEAR && x0.max(x1) >= right - NEAR && y0.max(y1) >= bottom - NEAR
     }
 
     fn all(&self) -> [f32; 4] {
-        [0.0, 0.0, self.size.0 as f32, self.size.1 as f32]
+        let [x0, y0, x1, y1] = self.area.edges();
+        [x0 as f32, y0 as f32, x1 as f32, y1 as f32]
+    }
+
+    /// Adds a box around all of `area` to the outline.
+    fn whole_outline(&mut self) {
+        let area = self.area;
+        self.outline.rect(area.w as f64, area.h as f64, &Affine { e: area.x as f64, f: area.y as f64, ..Affine::IDENTITY });
     }
 
     /// Opens a clip. If nothing can show in it, it stays closed, and this returns false.
@@ -416,7 +594,7 @@ impl Plan {
             Marks::Masks(masks) => {
                 if matches!(masks[0].mode, MaskMode::Subtract | MaskMode::Intersect) {
                     self.outline.clear();
-                    self.outline.rect(self.size.0 as f64, self.size.1 as f64, &Affine::IDENTITY);
+                    self.whole_outline();
                     self.mark(Fill::ClipCount, Fill::ClipSet);
                 }
                 for mask in masks {
@@ -430,7 +608,8 @@ impl Plan {
                     match mask.mode {
                         MaskMode::Subtract => self.mark(Fill::ClipCount, Fill::ClipCut),
                         MaskMode::Intersect => self.mark(Fill::MeetCount, Fill::ClipMeet),
-                        _ => self.mark(Fill::ClipCount, Fill::ClipSet),
+                        MaskMode::Difference => self.mark(Fill::ClipCount, Fill::ClipFlip),
+                        MaskMode::Add => self.mark(Fill::ClipCount, Fill::ClipSet),
                     }
                 }
                 around
@@ -452,18 +631,24 @@ impl Plan {
             self.outline.triangles(&mut self.vertices, shape);
         }
         let end = self.vertices.len() as u32;
-        let depth = self.clips.len();
         if end > first {
-            self.runs.push(Run { fill: count, depth, first, count: end - first });
+            self.shapes_run(count, first, end - first);
         }
         self.cover(then, bounds, shape);
+        if then == Fill::ClipFlip {
+            self.cover(Fill::ClipTidy, bounds, shape);
+        }
     }
 
     /// Draws a box, with a pixel more on each side.
     fn cover(&mut self, fill: Fill, bounds: [f32; 4], shape: u32) {
         let first = self.vertices.len() as u32;
         self.vertices.extend_from_slice(&box_of(bounds, shape));
-        self.runs.push(Run { fill, depth: self.clips.len(), first, count: 6 });
+        self.shapes_run(fill, first, 6);
+    }
+
+    fn shapes_run(&mut self, fill: Fill, first: u32, count: u32) {
+        self.waits.runs.push(Run { what: What::Shapes { fill, first, count }, depth: self.clips.len() });
     }
 
     /// Closes the innermost clip.
@@ -478,7 +663,7 @@ impl Plan {
     /// Clears what is on a surface outside a clip.
     fn keep_inside(&mut self, on: usize, marks: Marks<'_>) {
         self.lay();
-        if self.runs.len() == self.laid && self.surfaces[on].fresh {
+        if self.waits.runs.is_empty() && self.surfaces[on].fresh {
             return;
         }
         // With nothing marked, this clears it all.
@@ -487,115 +672,6 @@ impl Plan {
         let shape = self.shapes.len() as u32;
         self.shapes.push(self.solid([1.0; 4], 1.0));
         self.cover(Fill::Erase, self.all(), shape);
-    }
-
-    fn isolated(&mut self, on: usize, it: &Isolated, pictures: &[PictureSize]) {
-        let opacity = it.opacity.clamp(0.0, 1.0);
-        if !it.filters.is_empty() {
-            // Filters take in what is just outside the picture, so they get a larger surface. Its
-            // size goes in steps, so that a blur that changes doesn't need a new one each frame.
-            let reach = it.filters.iter().map(|it| it.reach()).sum::<f32>().ceil() as u32;
-            let pad = reach.div_ceil(32) * 32;
-            let mut node = [Node::Isolated(it.clone())];
-            if pad > 0 && translate(&mut node, pad as f64, pad as f64) {
-                if let Node::Isolated(moved) = &node[0] {
-                    let size = self.size;
-                    self.size = (size.0 + 2 * pad, size.1 + 2 * pad);
-                    let own = self.alone(moved, pictures);
-                    self.size = size;
-                    self.composite(on, own, opacity, it.blend, pad as f32);
-                    self.give_back(own);
-                    return;
-                }
-            }
-        }
-        let own = self.alone(it, pictures);
-        self.composite(on, own, opacity, it.blend, 0.0);
-        self.give_back(own);
-    }
-
-    /// A layer by itself: what is in it, then its masks, filters and matte.
-    fn alone(&mut self, it: &Isolated, pictures: &[PictureSize]) -> usize {
-        let mut own = self.take();
-        self.lay_nodes(own, &it.body, pictures);
-        if !it.masks.is_empty() && marks(&it.masks) {
-            self.keep_inside(own, Marks::Masks(&it.masks));
-        }
-        self.flush(own);
-        if !it.masks.is_empty() && !marks(&it.masks) {
-            let all = self.take();
-            if matches!(it.masks[0].mode, MaskMode::Subtract | MaskMode::Intersect) {
-                self.outline.clear();
-                self.outline.rect(self.size.0 as f64, self.size.1 as f64, &Affine::IDENTITY);
-                self.white(all);
-            }
-            for mask in &it.masks {
-                let (one, pad) = self.coverage(mask);
-                let put = match mask.mode {
-                    MaskMode::Add => Put::Over,
-                    MaskMode::Subtract => Put::Outside,
-                    MaskMode::Intersect => Put::Inside,
-                    MaskMode::Difference => Put::Either,
-                };
-                self.put(put, all, one, [mask.opacity.clamp(0.0, 1.0), 0.0, mask.inverted as u32 as f32, 0.0, pad]);
-                self.give_back(one);
-            }
-            self.put(Put::Inside, own, all, [1.0, 0.0, 0.0, 0.0, 0.0]);
-            self.give_back(all);
-        }
-        for filter in &it.filters {
-            own = self.filter(own, filter);
-        }
-        if let Some(matte) = &it.matte {
-            let source = self.take();
-            self.nodes(source, &matte.source, pictures);
-            let (put, luma, inverted) = match matte.kind {
-                MatteKind::Alpha => (Put::Inside, 0.0, 0.0),
-                MatteKind::InvertedAlpha => (Put::Outside, 0.0, 0.0),
-                MatteKind::Luma => (Put::Inside, 1.0, 0.0),
-                MatteKind::InvertedLuma => (Put::Inside, 1.0, 1.0),
-            };
-            self.put(put, own, source, [1.0, luma, inverted, 0.0, 0.0]);
-            self.give_back(source);
-        }
-        own
-    }
-
-    /// What one mask covers, on a surface with this much more room on each side.
-    fn coverage(&mut self, mask: &Mask) -> (usize, f32) {
-        let m = &mask.transform;
-        let sigma = (mask.feather * (m.a * m.d - m.b * m.c).abs().sqrt() / 4.0) as f32;
-        // A blurred edge takes in what is just outside the picture.
-        let pad = if sigma > SHARP { (sigma * 3.0).ceil().min(MOST_PAD) as u32 } else { 0 };
-        let pad = pad.div_ceil(32) * 32;
-        let size = self.size;
-        self.size = (size.0 + 2 * pad, size.1 + 2 * pad);
-        let mut one = self.take();
-        if let Some(c) = &mask.contour {
-            let outline = std::slice::from_ref(c);
-            let transform = Affine { e: m.e + pad as f64, f: m.f + pad as f64, ..*m };
-            // To grow or shrink it, its outline is added or taken away as a stroke of twice the width.
-            let style = edge_style(mask);
-            self.outline.clear();
-            self.outline.fill(outline, &transform);
-            if mask.expansion > 0.0 {
-                self.outline.stroke(outline, &style, &transform);
-            }
-            self.white(one);
-            if mask.expansion < 0.0 {
-                let edge = self.take();
-                self.outline.clear();
-                self.outline.stroke(outline, &style, &transform);
-                self.white(edge);
-                self.put(Put::Outside, one, edge, [1.0, 0.0, 0.0, 0.0, 0.0]);
-                self.give_back(edge);
-            }
-            if pad > 0 {
-                one = self.filter(one, &Filter::Blur { sx: sigma, sy: sigma });
-            }
-        }
-        self.size = size;
-        (one, pad as f32)
     }
 
     /// Returns the surface that has the result, and gives back the other if it is a new one.
@@ -622,7 +698,7 @@ impl Plan {
                 let mut shadow = self.take();
                 self.pass(Put::Blur, shadow, own, None, start(&[0.0, 0.0, 0.0, 1.0, r * a, g * a, b * a, a, dx, dy]));
                 shadow = self.filter(shadow, &Filter::Blur { sx: sigma, sy: sigma });
-                self.put(Put::Over, shadow, own, [1.0, 0.0, 0.0, 0.0, 0.0]);
+                self.put(Put::Over, shadow, own, [1.0, 0.0, 0.0]);
                 self.give_back(own);
                 shadow
             }
@@ -630,6 +706,14 @@ impl Plan {
     }
 
     // ─── Shapes ──────────────────────────────────────────────────────────
+
+    fn draw(&mut self, d: &Draw, pictures: &[PictureSize]) {
+        if let Shape::Image { index, w, h } = d.shape {
+            self.picture(d, index, w, h, pictures);
+        } else {
+            self.shape(d);
+        }
+    }
 
     fn shape(&mut self, d: &Draw) {
         self.outline.clear();
@@ -649,7 +733,7 @@ impl Plan {
     }
 
     /// Fills `outline` with a paint.
-    fn outlined(&mut self, even_odd: bool, paint: [f32; 20]) {
+    fn outlined(&mut self, even_odd: bool, paint: [f32; 24]) {
         let Some([x0, y0, x1, y1]) = self.outline.bounds() else { return };
         // Nothing of it would show.
         let around = self.clips.last().copied().unwrap_or(self.all());
@@ -681,12 +765,17 @@ impl Plan {
     /// One pass for the runs that wait, and the shapes that do.
     fn flush(&mut self, on: usize) {
         self.lay();
-        if self.runs.len() == self.laid {
+        if self.waits.runs.is_empty() {
             return;
         }
         let clear = self.clears(on);
-        self.steps.push(Step::Fill { on, clear, runs: (self.laid, self.runs.len()) });
-        self.laid = self.runs.len();
+        let from = self.runs.len();
+        self.runs.append(&mut self.waits.runs);
+        self.steps.push(Step::Draw { on, clear, runs: (from, self.runs.len()) });
+        self.waits.pixels = 0;
+        while let Some(it) = self.waits.held.pop() {
+            self.give_back(it);
+        }
     }
 
     /// Makes runs of the shapes that wait.
@@ -706,6 +795,7 @@ impl Plan {
     /// Adds the runs of the shapes that wait as they are. Convex shapes next to each other are one.
     fn in_order(&mut self) {
         let (base, depth) = (self.vertices.len() as u32, self.clips.len());
+        let run = |fill, first, count| Run { what: What::Shapes { fill, first, count }, depth };
         if base == 0 {
             std::mem::swap(&mut self.vertices, &mut self.turns.loose);
         } else {
@@ -716,12 +806,12 @@ impl Plan {
             let (first, count) = (base + it.first, it.count);
             if !it.is_convex {
                 let (fill, cover) = if it.even_odd { (Fill::CountEvenOdd, Fill::CoverEvenOdd) } else { (Fill::CountNonZero, Fill::CoverNonZero) };
-                self.runs.push(Run { fill, depth, first, count });
-                self.runs.push(Run { fill: cover, depth, first: first + count, count: 6 });
-            } else if let Some(last) = self.runs.last_mut().filter(|_| follows) {
-                last.count += count;
+                self.waits.runs.push(run(fill, first, count));
+                self.waits.runs.push(run(cover, first + count, 6));
+            } else if let Some(Run { what: What::Shapes { count: last, .. }, .. }) = self.waits.runs.last_mut().filter(|_| follows) {
+                *last += count;
             } else {
-                self.runs.push(Run { fill: Fill::Convex, depth, first, count });
+                self.waits.runs.push(run(Fill::Convex, first, count));
             }
             follows = it.is_convex;
         }
@@ -729,7 +819,7 @@ impl Plan {
 
     /// Adds the runs of the shapes that wait, one turn after the other.
     fn in_turns(&mut self) {
-        let last = self.turns.assign(self.size);
+        let last = self.turns.assign(self.area);
         // How many shapes have an earlier turn, which is where a turn's shapes start in `order`.
         let mut starts = vec![0usize; last as usize + 2];
         for it in &self.turns.waiting {
@@ -767,25 +857,27 @@ impl Plan {
         }
         let count = self.vertices.len() - start;
         if count > 0 {
-            self.runs.push(Run { fill, depth: self.clips.len(), first: start as u32, count: count as u32 });
+            self.shapes_run(fill, start as u32, count as u32);
         }
     }
 
-    fn solid(&self, [r, g, b, a]: [f32; 4], alpha: f32) -> [f32; 20] {
+    fn solid(&self, [r, g, b, a]: [f32; 4], alpha: f32) -> [f32; 24] {
         let a = a * alpha;
-        let mut out = [0.0f32; 20];
+        let mut out = [0.0f32; 24];
         out[8] = r * a;
         out[9] = g * a;
         out[10] = b * a;
         out[11] = a;
         out[17] = alpha;
-        out[18] = self.size.0 as f32;
-        out[19] = self.size.1 as f32;
+        out[18] = self.area.w as f32;
+        out[19] = self.area.h as f32;
+        out[20] = self.area.x as f32;
+        out[21] = self.area.y as f32;
         out
     }
 
-    fn paint(&mut self, d: &Draw) -> Option<[f32; 20]> {
-        let alpha = d.alpha.clamp(0.0, 1.0);
+    fn paint(&mut self, d: &Draw) -> Option<[f32; 24]> {
+        let alpha = d.alpha.clamp(0.0, 1.0) * self.alpha;
         let stops = match &d.paint {
             Paint::Solid([r, g, b]) => return Some(self.solid([*r as f32 / 255.0, *g as f32 / 255.0, *b as f32 / 255.0, 1.0], alpha)),
             Paint::Linear { stops, .. } | Paint::Radial { stops, .. } => stops,
@@ -852,33 +944,70 @@ impl Plan {
         self.steps.push(Step::Put { put, on, clear, from, backdrop, params: self.params.len() - 1 });
     }
 
-    /// The numbers are the opacity, whether brightness counts as coverage, whether coverage is
-    /// turned around, the blend mode, and how far in the margin of `from` ends.
-    fn put_over(&mut self, put: Put, on: usize, from: usize, backdrop: Option<usize>, [opacity, luma, inverted, mode, pad]: [f32; 5]) {
+    /// The block that `blit.wgsl` reads. The numbers are the opacity, whether brightness counts as
+    /// coverage, whether coverage is turned around, and the blend mode.
+    fn blit(&self, on: Area, from: usize, numbers: [f32; 4], is_whole: bool) -> [f32; BLOCK] {
+        let own = self.surfaces[from].area;
         let mut params = [0.0f32; BLOCK];
-        params[..6].copy_from_slice(&[opacity, luma, inverted, mode, pad, pad]);
-        self.pass(put, on, from, backdrop, params);
+        params[..4].copy_from_slice(&numbers);
+        let (dx, dy) = (on.x - own.x, on.y - own.y);
+        let all = [dx, dy, on.w as i32, on.h as i32, 0, 0, on.w as i32, on.h as i32];
+        let part = [dx, dy, on.w as i32, on.h as i32, -dx, -dy, own.w as i32 - dx, own.h as i32 - dy];
+        for (i, it) in (if is_whole { all } else { part }).into_iter().enumerate() {
+            params[4 + i] = it as f32;
+        }
+        params
     }
 
-    fn put(&mut self, put: Put, on: usize, from: usize, numbers: [f32; 5]) {
-        self.put_over(put, on, from, None, numbers);
+    fn put(&mut self, put: Put, on: usize, from: usize, [opacity, luma, inverted]: [f32; 3]) {
+        // Where `from` isn't, there is nothing, and that matters to some of these.
+        let is_whole = put == Put::Inside || inverted > 0.0;
+        let params = self.blit(self.surfaces[on].area, from, [opacity, luma, inverted, 0.0], is_whole);
+        self.pass(put, on, from, None, params);
     }
 
-    fn composite(&mut self, on: usize, from: usize, opacity: f32, blend: Blend, pad: f32) {
-        if blend == Blend::Normal {
-            self.put(Put::Over, on, from, [opacity, 0.0, 0.0, 0.0, pad]);
-            return;
+    /// Lets a finished layer wait for the pass of what is below it.
+    fn layer(&mut self, on: usize, from: usize, opacity: f32) {
+        if self.surfaces[from].fresh {
+            // Nothing was drawn on it.
+            return self.give_back(from);
+        }
+        let params = self.blit(self.area, from, [opacity * self.alpha, 0.0, 0.0, 0.0], false);
+        self.hold(on, from, false, params);
+    }
+
+    fn hold(&mut self, on: usize, from: usize, warps: bool, params: [f32; BLOCK]) {
+        self.lay();
+        self.params.push(params);
+        self.waits.runs.push(Run { what: What::Layer { warps, from, params: self.params.len() - 1 }, depth: self.clips.len() });
+        self.waits.held.push(from);
+        let (w, h) = self.surfaces[from].size;
+        self.waits.pixels += (w * h) as usize;
+        // Their surfaces can't be used again until then, so it shouldn't be too many. A pass forgets its
+        // clips, so it has to be outside of those.
+        if self.clips.is_empty() && self.waits.pixels > MOST_HELD * (self.whole.0 * self.whole.1) as usize {
+            self.flush(on);
+        }
+    }
+
+    /// Blends a finished layer with what is below it, which is never inside a clip.
+    fn blend(&mut self, on: usize, from: usize, opacity: f32, blend: Blend) {
+        if self.surfaces[from].fresh {
+            return self.give_back(from);
         }
         // The shader needs what is there, and a pass can't read what it draws on.
+        self.flush(on);
         self.read(on);
-        let copy = self.take_kind(true);
+        let copy = self.take_of(self.surfaces[on].size, true);
         self.surfaces[copy].fresh = false;
         self.steps.push(Step::Copy { from: on, to: copy });
-        self.put_over(Put::Blend, on, from, Some(copy), [opacity, 0.0, 0.0, blend as u32 as f32, pad]);
+        let params = self.blit(self.surfaces[on].area, from, [opacity, 0.0, 0.0, blend as u32 as f32], false);
+        self.pass(Put::Blend, on, from, Some(copy), params);
         self.give_back(copy);
+        self.give_back(from);
     }
 
-    fn picture(&mut self, on: usize, d: &Draw, index: usize, w: f64, h: f64, pictures: &[PictureSize]) {
+    fn picture(&mut self, d: &Draw, index: usize, w: f64, h: f64, pictures: &[PictureSize]) {
         let Some(size) = pictures.get(index).copied() else { return };
         if size.levels == 0 {
             return;
@@ -887,16 +1016,18 @@ impl Plan {
         let shown = (d.transform.a * d.transform.d - d.transform.b * d.transform.c).abs().sqrt() * w;
         let ratio = if shown > 0.0 { size.width as f64 / shown } else { 1.0 };
         let level = if ratio >= 2.0 { ratio.log2().floor() as usize } else { 0 };
+        self.lay();
         let first = self.corners.len() as u32;
+        let area = self.area;
         for [u, v] in [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0], [1.0, 1.0], [0.0, 1.0]] {
             let [x, y] = d.transform.apply(u * w, v * h);
-            self.corners.push([x as f32, y as f32, u as f32, v as f32]);
+            self.corners.push([(x - area.x as f64) as f32, (y - area.y as f64) as f32, u as f32, v as f32]);
         }
         let mut params = [0.0f32; BLOCK];
-        params[..3].copy_from_slice(&[self.size.0 as f32, self.size.1 as f32, d.alpha.clamp(0.0, 1.0)]);
+        params[..3].copy_from_slice(&[area.w as f32, area.h as f32, d.alpha.clamp(0.0, 1.0) * self.alpha]);
         self.params.push(params);
-        let clear = self.clears(on);
-        self.steps.push(Step::Picture { on, clear, picture: index, level: level.min(size.levels - 1), params: self.params.len() - 1, first });
+        let what = What::Picture { picture: index, level: level.min(size.levels - 1), params: self.params.len() - 1, first };
+        self.waits.runs.push(Run { what, depth: self.clips.len() });
     }
 }
 
@@ -914,12 +1045,7 @@ fn edge_style(mask: &Mask) -> StrokeStyle {
 
 /// Whether masks only say which pixels to keep, so that a bit of the stencil can.
 fn marks(masks: &[Mask]) -> bool {
-    masks.iter().all(|it| !it.inverted && it.opacity >= 1.0 && it.feather == 0.0 && it.expansion >= 0.0 && it.mode != MaskMode::Difference)
-}
-
-/// Whether a layer goes on what is below it as it is, but for its masks.
-fn is_whole(it: &Isolated) -> bool {
-    it.opacity >= 1.0 && it.blend == Blend::Normal && it.filters.is_empty() && it.matte.is_none()
+    masks.iter().all(|it| !it.inverted && it.opacity >= 1.0 && it.feather == 0.0 && it.expansion >= 0.0)
 }
 
 /// Whether it doesn't matter that a node is drawn on more than its own group.
@@ -932,15 +1058,8 @@ fn is_plain(node: &Node) -> bool {
     }
 }
 
-/// Whether all of this can be drawn in one pass, with this many clips around it.
-fn fits(nodes: &[Node], depth: usize) -> bool {
-    depth <= DEEPEST && nodes.iter().all(|node| match node {
-        Node::Draw(d) => d.blend == Blend::Normal && !matches!(d.shape, Shape::Image { .. }),
-        Node::Clip(c) => fits(&c.body, depth + 1),
-        Node::Isolated(it) => is_whole(it) && if it.masks.is_empty() { fits(&it.body, depth) } else { marks(&it.masks) && fits(&it.body, depth + 1) },
-        Node::Slot(_) => true,
-        Node::Plane(_) => false,
-    })
+fn meet(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
 }
 
 /// The color at a place from 0 to 1.

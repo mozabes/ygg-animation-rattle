@@ -7,8 +7,9 @@ struct Params {
     luma: f32,      // 0 none, 1 luminance
     invert: f32,    // 1 inverts the result
     mode: f32,      // blend mode index (`blend`)
-    offset: vec2<f32>, // read src this many pixels right of and below the target pixel (a grown layer)
-    pad: vec2<f32>,
+    offset: vec2<f32>, // read src this many pixels right of and below the target pixel
+    size: vec2<f32>,   // the target's
+    part: vec4<f32>,   // the edges of what is drawn: left, top, right, bottom
 };
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var samp: sampler;
@@ -17,25 +18,21 @@ struct Params {
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
 };
 
 @vertex
 fn vertex(@builtin(vertex_index) i: u32) -> VsOut {
+    var corners = array<vec2<f32>, 6>(vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0));
+    let p = mix(params.part.xy, params.part.zw, corners[i]) / params.size;
     var o: VsOut;
-    let x = f32((i << 1u) & 2u);
-    let y = f32(i & 2u);
-    o.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
-    o.uv = vec2<f32>(x, y);
+    o.pos = vec4<f32>(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
     return o;
 }
 
 fn fetch(in: VsOut) -> vec4<f32> {
-    var uv = in.uv;
-    if (params.offset.x != 0.0 || params.offset.y != 0.0) {
-        uv = (in.pos.xy + params.offset) / vec2<f32>(textureDimensions(src));
-    }
+    let uv = (in.pos.xy + params.offset) / vec2<f32>(textureDimensions(src));
     var c = textureSampleLevel(src, samp, uv, 0.0);
+    if (any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) { c = vec4<f32>(0.0); }
     if (params.luma > 0.5) {
         var rgb = vec3<f32>(0.0);
         if (c.a > 0.0) { rgb = c.rgb / c.a; }
@@ -121,7 +118,7 @@ fn blend_fn(mode: i32, cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
 @fragment
 fn blend(in: VsOut) -> @location(0) vec4<f32> {
     let s = fetch(in);
-    let b = textureSampleLevel(backdrop, samp, in.uv, 0.0);
+    let b = textureSampleLevel(backdrop, samp, in.pos.xy / params.size, 0.0);
     var cs = vec3<f32>(0.0);
     if (s.a > 0.0) { cs = s.rgb / s.a; }
     var cb = vec3<f32>(0.0);

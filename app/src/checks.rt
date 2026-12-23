@@ -13,6 +13,7 @@ mod outline;
 mod plan;
 mod player;
 mod properties;
+mod reach;
 mod read;
 mod scene;
 mod space;

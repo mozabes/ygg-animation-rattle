@@ -7,7 +7,8 @@ struct Draw {
     inv_ef: vec4<f32>,   // e, f, kind (0 solid, 1 linear, 2 radial), ramp row
     color: vec4<f32>,    // premultiplied solid colour
     grad: vec4<f32>,     // linear: from.xy, to.xy; radial: focal.xy, centre.xy
-    extra: vec4<f32>,    // radial radius, alpha, frame width, frame height
+    extra: vec4<f32>,    // radial radius, alpha, surface width, surface height
+    at: vec4<f32>,       // where the surface is in the picture
 };
 
 // One entry per shape of the batch; each vertex says which one it belongs to, so a run of shapes
@@ -27,7 +28,7 @@ fn vertex(@location(0) p: vec2<f32>, @location(1) index: i32) -> VsOut {
     let draw = draws[index];
     var o: VsOut;
     o.index = index;
-    o.pos = vec4<f32>(p.x / draw.extra.z * 2.0 - 1.0, 1.0 - p.y / draw.extra.w * 2.0, 0.0, 1.0);
+    o.pos = vec4<f32>((p.x - draw.at.x) / draw.extra.z * 2.0 - 1.0, 1.0 - (p.y - draw.at.y) / draw.extra.w * 2.0, 0.0, 1.0);
     o.px = p;
     return o;
 }

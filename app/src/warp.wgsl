@@ -3,7 +3,8 @@ struct Warp {
     c0: vec4<f32>,   // the matrix's columns: picture pixels to target pixels (X, Y, W)
     c1: vec4<f32>,
     c2: vec4<f32>,
-    size: vec4<f32>, // target (and texture) size, then the picture's
+    size: vec4<f32>, // the target's size, then the picture's
+    texture: vec4<f32>, // the texture's size
 };
 @group(0) @binding(0) var<uniform> warp: Warp;
 @group(0) @binding(1) var samp: sampler;
@@ -21,7 +22,7 @@ fn vertex(@builtin(vertex_index) i: u32) -> VsOut {
     let q = warp.c0.xyz * p.x + warp.c1.xyz * p.y + warp.c2.xyz;
     var o: VsOut;
     o.pos = vec4<f32>(2.0 * q.x / warp.size.x - q.z, q.z - 2.0 * q.y / warp.size.y, 0.0, q.z);
-    o.uv = p / warp.size.xy;
+    o.uv = p / warp.texture.xy;
     return o;
 }
 
