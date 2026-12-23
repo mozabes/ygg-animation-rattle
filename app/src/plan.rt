@@ -13,7 +13,7 @@
 //! finished waits like a shape does, so that its parent's pass can go on.
 
 use crate::affine::Affine;
-use crate::outline::Outline;
+use crate::outline::{Corner, HEAD, Outline, append};
 use crate::reach::{Area, reach_of};
 use crate::scene::*;
 use std::collections::HashMap;
@@ -97,24 +97,13 @@ const FEW: usize = 16;
 
 /// A shape that waits for its pass.
 struct Waiting {
-    /// The triangles in `loose`. After them, a shape that needs the stencil has the 6 of its box.
+    /// The corners in `loose`. After them, a shape that needs the stencil has the `BOX` of its box.
     first: u32,
     count: u32,
     is_convex: bool,
     even_odd: bool,
     bounds: [f32; 4],
     turn: u32,
-}
-
-/// `to.extend_from_slice(from)` in one copy. Rattle's own clones one item after the other.
-fn append(to: &mut Vec<[u32; 3]>, from: &[[u32; 3]]) {
-    to.reserve(from.len());
-    let end = to.len();
-    // The room is there, and the two are different lists.
-    unsafe {
-        std::ptr::copy_nonoverlapping(from.as_ptr(), to.as_mut_ptr().add(end), from.len());
-        to.set_len(end + from.len());
-    }
 }
 
 /// Puts shapes that don't overlap together, so that a few calls draw many of them. Each gets the
@@ -125,7 +114,7 @@ struct Turns {
     waiting: Vec<Waiting>,
     /// The last turn at each tile.
     tiles: Vec<u32>,
-    loose: Vec<[u32; 3]>,
+    loose: Vec<Corner>,
 }
 
 impl Turns {
@@ -201,7 +190,7 @@ pub struct Plan {
     pub steps: Vec<Step>,
     pub runs: Vec<Run>,
     /// A place, and the number of the shape in `shapes`.
-    pub vertices: Vec<[u32; 3]>,
+    pub vertices: Vec<Corner>,
     /// What `fill.wgsl` calls `Draw`.
     pub shapes: Vec<[f32; 24]>,
     pub params: Vec<[f32; BLOCK]>,
@@ -641,7 +630,7 @@ impl Plan {
         let first = self.vertices.len() as u32;
         // An outline with a point that is nowhere covers nothing.
         if self.outline.bounds().is_some() {
-            self.outline.triangles(&mut self.vertices, shape);
+            self.outline.write(&mut self.vertices, shape);
         }
         let end = self.vertices.len() as u32;
         if end > first {
@@ -657,7 +646,7 @@ impl Plan {
     fn cover(&mut self, fill: Fill, bounds: [f32; 4], shape: u32) {
         let first = self.vertices.len() as u32;
         self.vertices.extend_from_slice(&box_of(bounds, shape));
-        self.shapes_run(fill, first, 6);
+        self.shapes_run(fill, first, BOX);
     }
 
     fn shapes_run(&mut self, fill: Fill, first: u32, count: u32) {
@@ -756,7 +745,7 @@ impl Plan {
         let shape = self.shapes.len() as u32;
         let loose = &mut self.turns.loose;
         let first = loose.len() as u32;
-        self.outline.triangles(loose, shape);
+        self.outline.write(loose, shape);
         let count = loose.len() as u32 - first;
         if count == 0 {
             return;
@@ -820,7 +809,7 @@ impl Plan {
             if !it.is_convex {
                 let (fill, cover) = if it.even_odd { (Fill::CountEvenOdd, Fill::CoverEvenOdd) } else { (Fill::CountNonZero, Fill::CoverNonZero) };
                 self.waits.runs.push(run(fill, first, count));
-                self.waits.runs.push(run(cover, first + count, 6));
+                self.waits.runs.push(run(cover, first + count, BOX));
             } else if let Some(Run { what: What::Shapes { count: last, .. }, .. }) = self.waits.runs.last_mut().filter(|_| follows) {
                 *last += count;
             } else {
@@ -855,7 +844,7 @@ impl Plan {
             }
             for (even_odd, count, cover) in [(false, Fill::CountNonZero, Fill::CoverNonZero), (true, Fill::CountEvenOdd, Fill::CoverEvenOdd)] {
                 self.gather(count, all, |it| if it.even_odd == even_odd { Some((it.first, it.count)) } else { None });
-                self.gather(cover, all, |it| if it.even_odd == even_odd { Some((it.first + it.count, 6)) } else { None });
+                self.gather(cover, all, |it| if it.even_odd == even_odd { Some((it.first + it.count, BOX)) } else { None });
             }
         }
     }
@@ -1045,12 +1034,12 @@ impl Plan {
     }
 }
 
-/// The two triangles of a box, with a pixel more on each side.
-fn box_of([x0, y0, x1, y1]: [f32; 4], shape: u32) -> [[u32; 3]; 6] {
-    let corner = |x: f32, y: f32| [x.to_bits(), y.to_bits(), shape];
-    let (x0, y0, x1, y1) = (x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0);
-    [corner(x0, y0), corner(x1, y0), corner(x1, y1), corner(x0, y0), corner(x1, y1), corner(x0, y1)]
+/// The corners of a box, with a pixel more on each side.
+fn box_of([x0, y0, x1, y1]: [f32; 4], shape: u32) -> [Corner; BOX as usize] {
+    let (x0, y0, x1, y1) = ((x0 - 1.0).to_bits(), (y0 - 1.0).to_bits(), (x1 + 1.0).to_bits(), (y1 + 1.0).to_bits());
+    [[shape, 0, HEAD], [x0, y0, 1], [x1, y0, 2], [x1, y1, 3], [x0, y1, 4]]
 }
+const BOX: u32 = 5;
 
 /// The stroke that a mask's outline grows or shrinks by.
 fn edge_style(mask: &Mask) -> StrokeStyle {

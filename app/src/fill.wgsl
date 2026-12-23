@@ -11,22 +11,37 @@ struct Draw {
     at: vec4<f32>,       // where the surface is in the picture
 };
 
-// One entry per shape of the batch; each vertex says which one it belongs to, so a run of shapes
+// One entry per shape of the batch; each polygon says which one it belongs to, so a run of shapes
 // needs no rebinding and convex ones share a single draw call.
 @group(0) @binding(0) var<storage, read> draws: array<Draw>;
 @group(0) @binding(1) var ramp_sampler: sampler;
 @group(0) @binding(2) var ramp: texture_2d<f32>;
 
+// A corner of a polygon: `at` counts from 1. Before the first is a head, whose x is the number of the shape.
+struct Corner { x: u32, y: u32, at: u32 };
+const HEAD = 0xffffffffu;
+@group(0) @binding(3) var<storage, read> corners: array<Corner>;
+
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) px: vec2<f32>,
-    @location(1) @interpolate(flat) index: i32,
+    @location(1) @interpolate(flat) index: u32,
 };
 
 @vertex
-fn vertex(@location(0) p: vec2<f32>, @location(1) index: i32) -> VsOut {
-    let draw = draws[index];
+fn vertex(@builtin(vertex_index) i: u32) -> VsOut {
     var o: VsOut;
+    // The triangle of this corner, the next one and the polygon's first. The ones that aren't there have no area.
+    let own = i / 3u;
+    let at = corners[own].at;
+    if (at == HEAD || at < 2u || corners[own + 1u].at != at + 1u) {
+        o.pos = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        return o;
+    }
+    let index = corners[own - at].x;
+    let draw = draws[index];
+    let it = corners[select(own + i % 3u - 1u, own - at + 1u, i % 3u == 0u)];
+    let p = vec2<f32>(bitcast<f32>(it.x), bitcast<f32>(it.y));
     o.index = index;
     o.pos = vec4<f32>((p.x - draw.at.x) / draw.extra.z * 2.0 - 1.0, 1.0 - (p.y - draw.at.y) / draw.extra.w * 2.0, 0.0, 1.0);
     o.px = p;

@@ -10,11 +10,21 @@ const TOLERANCE: f32 = 0.04;
 
 type Point = [f32; 2];
 
+/// A corner of a polygon: x, y, and which of its corners it is, from 1. Before a polygon's first
+/// corner is one with the number of its shape and `HEAD`. The shader makes triangles of these: a fan
+/// from the first corner, which the stencil makes right for any shape.
+pub type Corner = [u32; 3];
+pub const HEAD: u32 = u32::MAX;
+
 /// Polygons, one after the other in one list.
 pub struct Outline {
-    points: Vec<Point>,
-    /// Where each polygon ends.
-    ends: Vec<usize>,
+    corners: Vec<Corner>,
+    /// Where the last polygon starts, and how many there are.
+    start: usize,
+    count: usize,
+    bounds: [f32; 4],
+    /// 0, unless a point is nowhere.
+    lost: f32,
     strokes: Strokes,
 }
 
@@ -33,25 +43,54 @@ struct Stroked {
     outline: Option<sk::Path>,
 }
 
-fn cubic(out: &mut Vec<Point>, p0: Point, p1: Point, p2: Point, p3: Point) {
-    let bend = |a: Point, b: Point, c: Point| {
-        let (x, y) = (a[0] - 2.0 * b[0] + c[0], a[1] - 2.0 * b[1] + c[1]);
-        x * x + y * y
-    };
-    let most = bend(p0, p1, p2).max(bend(p1, p2, p3)).sqrt();
-    let n = ((0.75 * most / TOLERANCE).sqrt().ceil() as usize).clamp(1, 256);
-    for k in 1..n {
-        let t = k as f32 / n as f32;
-        let u = 1.0 - t;
-        let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
-        out.push([a * p0[0] + b * p1[0] + c * p2[0] + d * p3[0], a * p0[1] + b * p1[1] + c * p2[1] + d * p3[1]]);
-    }
-    out.push(p3);
-}
+const NONE: [f32; 4] = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
 
 impl Outline {
     pub fn new() -> Outline {
-        Outline { points: Vec::new(), ends: Vec::new(), strokes: Strokes { kept: Vec::new(), next: 0 } }
+        Outline { corners: Vec::new(), start: 0, count: 0, bounds: NONE, lost: 0.0, strokes: Strokes { kept: Vec::new(), next: 0 } }
+    }
+
+    #[inline]
+    fn point(&mut self, [x, y]: Point) {
+        let at = (self.corners.len() - self.start) as u32;
+        self.corners.push([x.to_bits(), y.to_bits(), at]);
+        let it = &mut self.bounds;
+        if x < it[0] { it[0] = x; }
+        if y < it[1] { it[1] = y; }
+        if x > it[2] { it[2] = x; }
+        if y > it[3] { it[3] = y; }
+        self.lost += (x + y) * 0.0;
+    }
+
+    fn cubic(&mut self, p0: Point, p1: Point, p2: Point, p3: Point) {
+        let bend = |a: Point, b: Point, c: Point| {
+            let (x, y) = (a[0] - 2.0 * b[0] + c[0], a[1] - 2.0 * b[1] + c[1]);
+            x * x + y * y
+        };
+        let most = bend(p0, p1, p2).max(bend(p1, p2, p3)).sqrt();
+        let n = ((0.75 * most / TOLERANCE).sqrt().ceil() as usize).clamp(1, 256);
+        if n > 1 {
+            // The curve as a + bt + ct² + dt³.
+            let part = |i: usize| {
+                let b = 3.0 * (p1[i] - p0[i]);
+                let c = 3.0 * (p2[i] - p1[i]) - b;
+                (p0[i], b, c, p3[i] - p0[i] - b - c)
+            };
+            let ((ax, bx, cx, dx), (ay, by, cy, dy)) = (part(0), part(1));
+            let step = 1.0 / n as f32;
+            for k in 1..n {
+                let t = k as f32 * step;
+                self.point([((dx * t + cx) * t + bx) * t + ax, ((dy * t + cy) * t + by) * t + ay]);
+            }
+        }
+        self.point(p3);
+    }
+
+    /// Starts a polygon.
+    fn start(&mut self, first: Point) {
+        self.start = self.corners.len();
+        self.corners.push([0, 0, HEAD]);
+        self.point(first);
     }
 
     /// Call this before the shapes of a frame.
@@ -61,18 +100,21 @@ impl Outline {
     }
 
     pub fn clear(&mut self) {
-        self.points.clear();
-        self.ends.clear();
+        self.corners.clear();
+        self.start = 0;
+        self.count = 0;
+        self.bounds = NONE;
+        self.lost = 0.0;
     }
 
-    /// Ends a polygon. One of a single point covers nothing.
+    /// Ends a polygon. One of two points covers nothing.
     fn end(&mut self) {
-        let start = self.ends.last().copied().unwrap_or(0);
-        if self.points.len() - start >= 2 {
-            self.ends.push(self.points.len());
+        if self.corners.len() - self.start > 3 {
+            self.count += 1;
         } else {
-            self.points.truncate(start);
+            self.corners.truncate(self.start);
         }
+        self.start = self.corners.len();
     }
 
     /// Adds contours under `m`. Each is closed, as a fill closes its subpaths.
@@ -88,24 +130,28 @@ impl Outline {
             }
             let first = place(c.v[0]);
             let mut last = first;
-            self.points.push(first);
+            self.start(first);
             for k in 1..n {
                 let next = place(c.v[k]);
-                cubic(&mut self.points, last, place(c.o[k - 1]), place(c.i[k]), next);
+                self.cubic(last, place(c.o[k - 1]), place(c.i[k]), next);
                 last = next;
             }
             if c.closed {
-                cubic(&mut self.points, last, place(c.o[n - 1]), place(c.i[0]), first);
+                self.cubic(last, place(c.o[n - 1]), place(c.i[0]), first);
             }
             self.end();
         }
     }
 
     pub fn rect(&mut self, w: f64, h: f64, m: &Affine) {
-        for [x, y] in [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]] {
+        let place = |x: f64, y: f64| {
             let [x, y] = m.apply(x, y);
-            self.points.push([x as f32, y as f32]);
-        }
+            [x as f32, y as f32]
+        };
+        self.start(place(0.0, 0.0));
+        self.point(place(w, 0.0));
+        self.point(place(w, h));
+        self.point(place(0.0, h));
         self.end();
     }
 
@@ -139,21 +185,21 @@ impl Outline {
                 sk::PathSegment::MoveTo(p) => {
                     self.end();
                     last = place(p);
-                    self.points.push(last);
+                    self.start(last);
                 }
                 sk::PathSegment::LineTo(p) => {
                     last = place(p);
-                    self.points.push(last);
+                    self.point(last);
                 }
                 sk::PathSegment::QuadTo(q, p) => {
                     let (q, p) = (place(q), place(p));
                     let third = |from: Point| [from[0] + 2.0 / 3.0 * (q[0] - from[0]), from[1] + 2.0 / 3.0 * (q[1] - from[1])];
-                    cubic(&mut self.points, last, third(last), third(p), p);
+                    self.cubic(last, third(last), third(p), p);
                     last = p;
                 }
                 sk::PathSegment::CubicTo(q, r, p) => {
                     let p = place(p);
-                    cubic(&mut self.points, last, place(q), place(r), p);
+                    self.cubic(last, place(q), place(r), p);
                     last = p;
                 }
                 sk::PathSegment::Close => self.end(),
@@ -164,40 +210,17 @@ impl Outline {
 
     /// The smallest box around it all, `None` if it is empty or a point is nowhere.
     pub fn bounds(&self) -> Option<[f32; 4]> {
-        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-        for q in &self.points {
-            if !(q[0].is_finite() && q[1].is_finite()) {
-                return None;
-            }
-            x0 = x0.min(q[0]);
-            y0 = y0.min(q[1]);
-            x1 = x1.max(q[0]);
-            y1 = y1.max(q[1]);
-        }
-        if x0 > x1 { None } else { Some([x0, y0, x1, y1]) }
+        if self.count == 0 || self.lost != 0.0 { None } else { Some(self.bounds) }
     }
 
-    /// Adds its triangles, each vertex with the number of its shape. A polygon is a fan from its
-    /// first point, which the stencil makes right for any shape.
-    pub fn triangles(&self, out: &mut Vec<[u32; 3]>, shape: u32) {
-        let vertex = |q: Point| [q[0].to_bits(), q[1].to_bits(), shape];
-        let mut start = 0;
-        for &end in &self.ends {
-            let polygon = &self.points[start..end];
-            start = end;
-            if polygon.len() < 3 {
-                continue;
-            }
-            let first = vertex(polygon[0]);
-            let mut before = vertex(polygon[1]);
-            for &q in &polygon[2..] {
-                let next = vertex(q);
-                out.push(first);
-                out.push(before);
-                out.push(next);
-                before = next;
+    /// Adds its corners to a list.
+    pub fn write(&mut self, out: &mut Vec<Corner>, shape: u32) {
+        for it in &mut self.corners {
+            if it[2] == HEAD {
+                it[0] = shape;
             }
         }
+        append(out, &self.corners);
     }
 
     /// Whether it is one polygon where every turn goes the same way, once around.
@@ -205,15 +228,17 @@ impl Outline {
         // Closer points than this are one point: where flattened curves meet there are slivers
         // whose direction is only rounding.
         const NEAR: f32 = 0.01;
-        if self.ends.len() != 1 {
+        if self.count != 1 {
             return false;
         }
         let apart = |a: Point, b: Point| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() > NEAR;
-        let first = self.points[0];
+        let at = |it: &Corner| [f32::from_bits(it[0]), f32::from_bits(it[1])];
+        let first = at(&self.corners[1]);
         let (mut last, mut edge, mut first_edge) = (first, [0.0f32; 2], [0.0f32; 2]);
         let mut turns = Turns { sign: 0.0, x_flips: 0, last_x: 0.0 };
         let mut edges = 0;
-        for &q in &self.points[1..] {
+        for it in &self.corners[2..] {
+            let q = at(it);
             // The end may be the start again.
             if !apart(last, q) {
                 continue;
@@ -329,4 +354,15 @@ fn path_of(contours: &[Contour]) -> Option<sk::Path> {
         }
     }
     path.finish()
+}
+
+/// Adds to the end of a list.
+pub fn append(to: &mut Vec<Corner>, from: &[Corner]) {
+    to.reserve(from.len());
+    let end = to.len();
+    // The room is there, and the two are different lists.
+    unsafe {
+        std::ptr::copy_nonoverlapping(from.as_ptr(), to.as_mut_ptr().add(end), from.len());
+        to.set_len(end + from.len());
+    }
 }

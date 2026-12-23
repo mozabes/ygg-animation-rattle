@@ -1,5 +1,6 @@
 //! Runs a plan on the GPU.
 
+use crate::outline::HEAD;
 use crate::plan::{BLOCK, DEEPEST, FILLS, Fill, PictureSize, Plan, Put, RAMP_ROWS, Run, Step, What};
 use crate::scene::Scene;
 use std::collections::HashMap;
@@ -100,7 +101,7 @@ pub struct Renderer {
 impl Renderer {
     pub fn new(pictures: usize) -> Renderer {
         let uniform = Binding::UniformAt(SEEN);
-        let fill_layout = Layout::new(&[Binding::Storage, Binding::Sampler, Binding::Texture]);
+        let fill_layout = Layout::new(&[Binding::Storage, Binding::Sampler, Binding::Texture, Binding::Storage]);
         let put_layout = Layout::new(&[uniform, Binding::Sampler, Binding::Texture, Binding::Texture]);
         let blur_layout = Layout::new(&[uniform, Binding::Texture, Binding::Sampler]);
 
@@ -132,7 +133,7 @@ impl Renderer {
             plan: Plan::new(), pipelines, shaders, fill_layout, put_layout, blur_layout,
             smooth: Sampler::new(true), exact: Sampler::new(false),
             ramp: Texture::new(256, RAMP_ROWS as u32, Format::Rgba8, 1),
-            vertices: Room::new(Usage::Vertex), corners: Room::new(Usage::Vertex), shapes: Room::new(Usage::Storage), params: Room::new(Usage::Uniform),
+            vertices: Room::new(Usage::Storage), corners: Room::new(Usage::Vertex), shapes: Room::new(Usage::Storage), params: Room::new(Usage::Uniform),
             fill_group: None, groups: HashMap::new(), canvases: Vec::new(), stencils: Vec::new(),
             pictures: (0..pictures).map(|_| Vec::new()).collect(), sizes: vec![PictureSize::default(); pictures],
         }
@@ -172,10 +173,12 @@ impl Renderer {
 
     fn upload(&mut self) {
         let plan = &mut self.plan;
-        self.vertices.write(&plan.vertices);
+        // The shader looks one further than what it draws.
+        plan.vertices.push([0, 0, HEAD]);
+        let moved = self.vertices.write(&plan.vertices);
         self.corners.write(&plan.corners);
-        if self.shapes.write(&plan.shapes) || self.fill_group.is_none() {
-            self.fill_group = Some(BindGroup::of(&self.fill_layout, &[Item::Buffer(&self.shapes.buffer), Item::Sampler(&self.smooth), Item::Texture(&self.ramp)]));
+        if self.shapes.write(&plan.shapes) || moved || self.fill_group.is_none() {
+            self.fill_group = Some(BindGroup::of(&self.fill_layout, &[Item::Buffer(&self.shapes.buffer), Item::Sampler(&self.smooth), Item::Texture(&self.ramp), Item::Buffer(&self.vertices.buffer)]));
         }
         if self.params.write(&plan.params) {
             self.groups.clear();
@@ -323,13 +326,12 @@ impl Renderer {
             match run.what {
                 What::Shapes { first, count, .. } => {
                     if !has_shapes {
-                        pass.vertices(0, &self.vertices.buffer);
                         if let Some(group) = &self.fill_group {
                             pass.bind(group);
                         }
                         has_shapes = true;
                     }
-                    pass.draw_from(first, count);
+                    pass.draw_from(3 * first, 3 * count);
                 }
                 What::Layer { warps, from, params } => {
                     pass.bind_at(&self.groups[&Reads { from, backdrop: None, is_blur: false, smooth: warps }], params as u32 * STRIDE);
@@ -406,9 +408,7 @@ fn fill_pipeline(shader: &Shader, layout: &Layout, fill: Fill, depth: usize) -> 
         Fill::Erase => Some((Factor::Zero, Factor::Zero)),
         _ => None,
     };
-    let place = Attribute { slot: 0, count: 2, integers: false, offset: 0, stride: 12, per_instance: false };
-    let shape = Attribute { count: 1, integers: true, offset: 8, ..place };
-    Pipeline::with(shader, layout, &[place, shape], Options {
+    Pipeline::with(shader, layout, &[], Options {
         fragment: "fragment", format: Format::Rgba8, samples: SAMPLES, blend, writes_color: blend.is_some(), stencil: Some(Stencil::Rule(rule)),
     })
 }
