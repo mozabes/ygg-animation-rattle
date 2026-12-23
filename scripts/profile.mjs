@@ -1,4 +1,5 @@
 // Says which functions a player's time goes to: npm run profile -- FILE... [--frames=60] [--top=25]
+// `player.wasm` has no names in it, so that script builds one that does.
 import { basename, dirname, resolve } from "node:path";
 import { openPage } from "./browser.mjs";
 
@@ -11,7 +12,7 @@ for (const path of args.filter((it) => !it.startsWith("--")).map((it) => resolve
   await page.evaluate(async (url) => {
     const { createPlayer, loadModule } = await import("/ygg-animation-rattle/web/player.js");
     const canvas = document.body.appendChild(document.createElement("canvas"));
-    const player = await createPlayer(canvas, new Uint8Array(await (await fetch(url)).arrayBuffer()), loadModule("/ygg-animation-rattle/public/player.wasm"));
+    const player = await createPlayer(canvas, new Uint8Array(await (await fetch(url)).arrayBuffer()), loadModule("/ygg-animation-rattle/build/named.wasm"));
     [canvas.width, canvas.height] = [player.width, player.height];
     window.run = async (count) => {
       for (let i = 0; i < count; i++) {

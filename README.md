@@ -32,7 +32,7 @@ Anywhere else, as an element:
 
 ## Which player to use
 
-It needs WebGPU, and about 0.8 MB of gzipped wasm. For a small icon, or a browser without WebGPU, use
+It needs WebGPU, and about 0.5 MB of gzipped wasm. For a small icon, or a browser without WebGPU, use
 ygg-animation. To choose as the page loads:
 
 ```js
@@ -184,4 +184,4 @@ with 8 frames and 3 passes.
 | adrock | 3.5 (0.7) | 3.0 (0.3) | 9.7 (0.5) |
 
 In small scenes much of the time is the wait for the GPU, which is about 3 ms here for any player.
-`player.wasm` is 2.9 MB, or 0.8 MB gzipped.
+`player.wasm` is 1.4 MB, or 0.5 MB gzipped.
