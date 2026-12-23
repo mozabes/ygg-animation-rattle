@@ -19,6 +19,8 @@ const RAMP_KEPT: usize = 1024;
 pub const BLOCK: usize = 64;
 /// A sigma less than this many pixels blurs nothing.
 const SHARP: f32 = 0.05;
+/// The most room that a mask's blur gets on each side.
+const MOST_PAD: f32 = 1024.0;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Fill {
@@ -279,24 +281,14 @@ impl Plan {
                 self.white(all);
             }
             for mask in &it.masks {
-                let one = self.take();
-                if let Some(c) = &mask.contour {
-                    self.outline.clear();
-                    self.outline.fill(std::slice::from_ref(c), &mask.transform);
-                    if mask.expansion > 0.0 {
-                        // To grow it, its outline is added as a stroke of twice the width.
-                        let style = StrokeStyle { width: mask.expansion * 2.0, cap: Cap::Butt, join: Join::Round, miter_limit: None, dash: None };
-                        self.outline.stroke(std::slice::from_ref(c), &style, &mask.transform);
-                    }
-                    self.white(one);
-                }
+                let (one, pad) = self.coverage(mask);
                 let put = match mask.mode {
                     MaskMode::Add => Put::Over,
                     MaskMode::Subtract => Put::Outside,
                     MaskMode::Intersect => Put::Inside,
                     MaskMode::Difference => Put::Either,
                 };
-                self.put(put, all, one, [mask.opacity.clamp(0.0, 1.0), 0.0, mask.inverted as u32 as f32, 0.0, 0.0]);
+                self.put(put, all, one, [mask.opacity.clamp(0.0, 1.0), 0.0, mask.inverted as u32 as f32, 0.0, pad]);
                 self.give_back(one);
             }
             self.put(Put::Inside, own, all, [1.0, 0.0, 0.0, 0.0, 0.0]);
@@ -318,6 +310,43 @@ impl Plan {
             self.give_back(source);
         }
         own
+    }
+
+    /// What one mask covers, on a surface with this much more room on each side.
+    fn coverage(&mut self, mask: &Mask) -> (usize, f32) {
+        let m = &mask.transform;
+        let sigma = (mask.feather * (m.a * m.d - m.b * m.c).abs().sqrt() / 4.0) as f32;
+        // A blurred edge takes in what is just outside the picture.
+        let pad = if sigma > SHARP { (sigma * 3.0).ceil().min(MOST_PAD) as u32 } else { 0 };
+        let pad = pad.div_ceil(32) * 32;
+        let size = self.size;
+        self.size = (size.0 + 2 * pad, size.1 + 2 * pad);
+        let mut one = self.take();
+        if let Some(c) = &mask.contour {
+            let outline = std::slice::from_ref(c);
+            let transform = Affine { e: m.e + pad as f64, f: m.f + pad as f64, ..*m };
+            // To grow or shrink it, its outline is added or taken away as a stroke of twice the width.
+            let style = StrokeStyle { width: mask.expansion.abs() * 2.0, cap: Cap::Butt, join: Join::Round, miter_limit: None, dash: None };
+            self.outline.clear();
+            self.outline.fill(outline, &transform);
+            if mask.expansion > 0.0 {
+                self.outline.stroke(outline, &style, &transform);
+            }
+            self.white(one);
+            if mask.expansion < 0.0 {
+                let edge = self.take();
+                self.outline.clear();
+                self.outline.stroke(outline, &style, &transform);
+                self.white(edge);
+                self.put(Put::Outside, one, edge, [1.0, 0.0, 0.0, 0.0, 0.0]);
+                self.give_back(edge);
+            }
+            if pad > 0 {
+                one = self.filter(one, &Filter::Blur { sx: sigma, sy: sigma });
+            }
+        }
+        self.size = size;
+        (one, pad as f32)
     }
 
     /// Returns the surface that has the result, and gives back the other if it is a new one.

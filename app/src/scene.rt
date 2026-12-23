@@ -147,6 +147,8 @@ pub struct Mask {
     pub opacity: f32,
     /// Pixels in local space; grows (or, negative, shrinks) coverage by stroking the outline.
     pub expansion: f64,
+    /// How wide the edge is, in local pixels, with the outline in its middle.
+    pub feather: f64,
     /// `None`: an open or empty outline, which covers nothing.
     pub contour: Option<Contour>,
     pub transform: Affine,

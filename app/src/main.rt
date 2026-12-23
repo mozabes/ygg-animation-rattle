@@ -1,155 +1,22 @@
-//! Plays ygg-animation files. The page calls the functions here, and `web/player.js` is its half.
+//! Plays ygg-animation files.
 
 #![dialect(Rust)]
 
 mod affine;
+mod boolean;
 mod eval;
 mod format;
 mod geometry;
 mod gpu;
+mod modifiers;
 mod outline;
 mod plan;
+mod player;
 mod properties;
 mod read;
 mod scene;
 mod space;
 mod space3;
 mod trig;
-
-use eval::{Frame, evaluate};
-use format::AnimationT;
-use gpu::Renderer;
-use ygg_web::gpu::{Texture, size};
-
-mod js {
-    unsafe extern "C" {
-        /// Why a file can't be played.
-        pub unsafe fn js_problem(text: *const u8, size: usize);
-    }
-}
-
-pub struct Player {
-    animation: AnimationT,
-    /// For measurements that need no GPU.
-    plan: plan::Plan,
-    renderer: Option<Renderer>,
-}
-
-/// Room for a file, which JS then fills in.
-#[unsafe(no_mangle)]
-pub extern "C" fn room(size: u32) -> *mut Vec<u8> {
-    Box::into_raw(Box::new(vec![0u8; size as usize]))
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn room_at(room: *mut Vec<u8>) -> *const u8 {
-    unsafe { (*room).as_ptr() }
-}
-
-/// Reads the file, and frees its room. Returns null if it can't be played.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn open(room: *mut Vec<u8>) -> *mut Player {
-    let file = unsafe { Box::from_raw(room) };
-    match read::decode(&file) {
-        Ok(animation) => Box::into_raw(Box::new(Player { animation, plan: plan::Plan::new(), renderer: None })),
-        Err(problem) => {
-            let text = problem.text();
-            unsafe { js::js_problem(text.as_ptr(), text.len()) };
-            std::ptr::null_mut()
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn close(player: *mut Player) {
-    drop(unsafe { Box::from_raw(player) });
-}
-
-/// Its width, height, frames a second, and first and last frame.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn fact(player: *const Player, which: u32) -> f64 {
-    let it = unsafe { &(*player).animation };
-    (match which {
-        0 => it.width,
-        1 => it.height,
-        2 => it.frame_rate,
-        3 => it.in_point,
-        _ => it.out_point,
-    }) as f64
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn picture_count(player: *const Player) -> u32 {
-    unsafe { (*player).animation.images.as_ref().map_or(0, |all| all.len() as u32) }
-}
-
-/// A picture's bytes, as they are in the file. JS decodes them.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn picture_at(player: *const Player, index: u32) -> *const u8 {
-    unsafe { picture_bytes(&(*player).animation, index).as_ptr() }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn picture_size(player: *const Player, index: u32) -> u32 {
-    unsafe { picture_bytes(&(*player).animation, index).len() as u32 }
-}
-
-fn picture_bytes(animation: &AnimationT, index: u32) -> &[u8] {
-    let picture = animation.images.as_deref().and_then(|all| all.get(index as usize));
-    picture.and_then(|it| it.data.as_deref()).unwrap_or(&[])
-}
-
-/// Gets the GPU ready, before any picture is added and anything is drawn.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn prepare(player: *mut Player) {
-    let player = unsafe { &mut *player };
-    let pictures = player.animation.images.as_ref().map_or(0, |all| all.len());
-    player.renderer = Some(Renderer::new(pictures));
-}
-
-/// Takes over a texture that has a picture. After it come its smaller copies, each half the last.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn add_picture(player: *mut Player, index: u32, texture: u32, width: u32, height: u32) {
-    if let Some(renderer) = unsafe { &mut (*player).renderer } {
-        renderer.add_picture(index as usize, Texture::from_js(texture, width, height));
-    }
-}
-
-/// Draws a frame on the canvas, as large as fits.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn draw(player: *mut Player, frame: f64) {
-    let Player { animation, renderer, .. } = unsafe { &mut *player };
-    let (width, height) = size();
-    if let Some(renderer) = renderer {
-        renderer.draw(&evaluate(&Frame::fitted(animation, width, height), frame));
-    }
-}
-
-/// Works out a frame and, with `planned`, the passes that would draw it, for measurements that need
-/// no GPU. Returns how many nodes or passes there are.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn work_out(player: *mut Player, frame: f64, planned: bool) -> u32 {
-    let Player { animation, plan, .. } = unsafe { &mut *player };
-    let scene = evaluate(&Frame::fitted(animation, animation.width as u32, animation.height as u32), frame);
-    if planned {
-        plan.frame(&scene, &[]);
-        plan.steps.len() as u32
-    } else {
-        scene.count() as u32
-    }
-}
-
-/// Prints the animation, for the tests.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn print(player: *const Player) {
-    println!("{:?}", unsafe { &(*player).animation });
-}
-
-/// Prints what is on screen at a frame, at the animation's own size.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn print_scene(player: *const Player, frame: f64) {
-    let animation = unsafe { &(*player).animation };
-    println!("{:?}", evaluate(&Frame::fitted(animation, animation.width as u32, animation.height as u32), frame));
-}
 
 fn main() {}

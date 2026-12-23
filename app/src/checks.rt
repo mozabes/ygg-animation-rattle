@@ -1,0 +1,73 @@
+//! The player, and what the tests need to see inside it. The page's build has no use for the text.
+
+#![dialect(Rust)]
+
+mod affine;
+mod boolean;
+mod eval;
+mod format;
+mod geometry;
+mod gpu;
+mod modifiers;
+mod outline;
+mod plan;
+mod player;
+mod properties;
+mod read;
+mod scene;
+mod space;
+mod space3;
+mod trig;
+
+use boolean::BooleanOp;
+use eval::{Frame, evaluate};
+use player::Player;
+use scene::{Contour, Join};
+
+/// Prints the animation, for the tests.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn print(player: *const Player) {
+    println!("{:?}", unsafe { &(*player).animation });
+}
+
+/// Prints what is on screen at a frame, at the animation's own size.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn print_scene(player: *const Player, frame: f64) {
+    let animation = unsafe { &(*player).animation };
+    println!("{:?}", evaluate(&Frame::fitted(animation, animation.width as u32, animation.height as u32), frame));
+}
+
+/// Changes some paths and prints what they become. `numbers` has, for each path, whether it is closed
+/// and how many vertices it has, then each vertex's place and handles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn print_changed(numbers: *const Vec<u8>, which: u32, a: f64, b: f64, c: f64) {
+    let bytes = unsafe { &*numbers };
+    let mut numbers = bytes.chunks_exact(8).map(|it| f64::from_le_bytes([it[0], it[1], it[2], it[3], it[4], it[5], it[6], it[7]]));
+    let mut paths: Vec<Contour> = Vec::new();
+    while let Some(closed) = numbers.next() {
+        let mut path = Contour { closed: closed != 0.0, ..Default::default() };
+        for _ in 0..numbers.next().unwrap() as usize {
+            let mut point = || [numbers.next().unwrap(), numbers.next().unwrap()];
+            path.v.push(point());
+            path.o.push(point());
+            path.i.push(point());
+        }
+        paths.push(path);
+    }
+    let join = if b == 1.0 { Join::Round } else if b == 2.0 { Join::Bevel } else { Join::Miter };
+    let each = |change: &dyn Fn(&Contour) -> Contour| -> Vec<Contour> { paths.iter().map(|it| change(it)).collect() };
+    let changed = match which {
+        0 => each(&|it| modifiers::zig_zag(it, a, b, c != 0.0)),
+        1 => each(&|it| modifiers::offset_path(it, a, join, c)),
+        2 => each(&|it| modifiers::pucker_bloat(it, a)),
+        3 => modifiers::twist(&paths, a, [b, c]),
+        _ => {
+            let op = [BooleanOp::Add, BooleanOp::Subtract, BooleanOp::Intersect, BooleanOp::Exclude][a as usize];
+            let operands: Vec<Vec<Contour>> = paths.iter().map(|it| vec![it.clone()]).collect();
+            boolean::combine_paths(&operands, op)
+        }
+    };
+    println!("{:?}", changed.iter().map(|it| (it.closed, &it.v, &it.o, &it.i)).collect::<Vec<_>>());
+}
+
+fn main() {}

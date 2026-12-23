@@ -2,7 +2,9 @@
 //! `render.ts` function for function (`render_comp`, `render_layer`, `walk`, `draw_style`, ...) so
 //! the two can be read side by side.
 
+use crate::boolean::{BooleanOp, combine_paths};
 use crate::geometry::*;
+use crate::modifiers::{offset_path, pucker_bloat, twist, zig_zag};
 use crate::properties::*;
 use crate::space3::*;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -596,7 +598,7 @@ fn mask_outline(mask: &MaskT, frame: f64) -> MaskClip {
     if mask.inverted || mask.mode == MaskMode::Subtract {
         return MaskClip::NotApplicable;
     }
-    if resolve_scalar(&mask.expansion, frame, 0.0) != 0.0 {
+    if resolve_scalar(&mask.expansion, frame, 0.0) != 0.0 || feather_of(mask, frame) > 0.0 {
         return MaskClip::NotApplicable;
     }
     if resolve_scalar(&mask.opacity, frame, 100.0) < 100.0 {
@@ -606,6 +608,12 @@ fn mask_outline(mask: &MaskT, frame: f64) -> MaskClip {
         Some(p) if p.closed && p.v.len() > 1 => MaskClip::Outline(p),
         _ => MaskClip::Nothing,
     }
+}
+
+/// x and y are averaged, since the player has one radius for both.
+fn feather_of(mask: &MaskT, frame: f64) -> f64 {
+    let [x, y] = resolve_vector(&mask.feather, frame, [0.0, 0.0]);
+    ((x + y) / 2.0).max(0.0)
 }
 
 fn scene_mask(mask: &MaskT, world: Affine, frame: f64) -> sc::Mask {
@@ -620,6 +628,7 @@ fn scene_mask(mask: &MaskT, world: Affine, frame: f64) -> sc::Mask {
         inverted: mask.inverted,
         opacity: (resolve_scalar(&mask.opacity, frame, 100.0) / 100.0) as f32,
         expansion: resolve_scalar(&mask.expansion, frame, 0.0),
+        feather: feather_of(mask, frame),
         contour,
         transform: world,
     }
@@ -738,7 +747,13 @@ fn walk<'a>(source: &[Item<'a>], matrix: Affine, opacity: f64, st: &mut ShapeSta
                     m.shapes.push(elem.clone());
                 }
             }
-            ShapeItemT::TrimShape(_) | ShapeItemT::RoundedCornersShape(_) => {
+            ShapeItemT::TrimShape(_)
+            | ShapeItemT::RoundedCornersShape(_)
+            | ShapeItemT::ZigZagShape(_)
+            | ShapeItemT::OffsetPathShape(_)
+            | ShapeItemT::PuckerBloatShape(_)
+            | ShapeItemT::TwistShape(_)
+            | ShapeItemT::MergePathsShape(_) => {
                 st.modifiers.push(Modifier { shape, shapes: Vec::new(), closed: false });
                 own_modifiers.push(st.modifiers.len() - 1);
             }
@@ -803,14 +818,112 @@ fn apply_modifier(m: &Modifier<'_>, frame: f64) {
         ShapeItemT::RoundedCornersShape(r) => {
             let radius = resolve_scalar(&r.radius, frame, 0.0);
             if radius != 0.0 {
+                change_each(m, |p| round_corners(p, radius));
+            }
+        }
+        ShapeItemT::ZigZagShape(z) => {
+            let size = resolve_scalar(&z.size, frame, 0.0);
+            let ridges = resolve_scalar(&z.ridges, frame, 0.0);
+            if size != 0.0 {
+                change_each(m, |p| zig_zag(p, size, ridges, z.point == ZigZagPoint::Smooth));
+            }
+        }
+        ShapeItemT::OffsetPathShape(o) => {
+            let amount = resolve_scalar(&o.amount, frame, 0.0);
+            let limit = resolve_scalar(&o.miter_limit, frame, 4.0);
+            let join = match o.join {
+                LineJoin::Round => sc::Join::Round,
+                LineJoin::Bevel => sc::Join::Bevel,
+                _ => sc::Join::Miter,
+            };
+            if amount != 0.0 {
+                change_each(m, |p| offset_path(p, amount, join, limit));
+            }
+        }
+        ShapeItemT::PuckerBloatShape(b) => {
+            let amount = resolve_scalar(&b.amount, frame, 0.0);
+            if amount != 0.0 {
+                change_each(m, |p| pucker_bloat(p, amount));
+            }
+        }
+        ShapeItemT::TwistShape(t) => {
+            let angle = resolve_scalar(&t.angle, frame, 0.0);
+            let centre = resolve_vector(&t.center, frame, [0.0, 0.0]);
+            if angle != 0.0 {
                 for e in &m.shapes {
                     let mut e = e.borrow_mut();
-                    e.paths = e.paths.iter().map(|p| round_corners(p, radius)).collect();
+                    e.paths = twist(&e.paths, angle, centre);
                 }
             }
         }
+        ShapeItemT::MergePathsShape(it) => merge_paths(&m.shapes, it),
         _ => {}
     }
+}
+
+fn change_each(m: &Modifier<'_>, change: impl Fn(&Contour) -> Contour) {
+    for e in &m.shapes {
+        let mut e = e.borrow_mut();
+        e.paths = e.paths.iter().map(|p| change(p)).collect();
+    }
+}
+
+/// The paths above become one set, held by the first of them in the list (`shapes` is collected
+/// bottom up, so that is the last entry), in that shape's space. It is the one the others are
+/// subtracted from.
+fn merge_paths(shapes: &[ElemRef], item: &MergePathsShapeT) {
+    // One shape by itself stays as it is, curves and all.
+    let Some((base, others)) = shapes.split_last() else { return };
+    if others.is_empty() {
+        return;
+    }
+    let Some(inverse) = base.borrow().matrix.invert() else { return };
+    let mut operands = vec![std::mem::take(&mut base.borrow_mut().paths)];
+    for e in others.iter().rev() {
+        let mut e = e.borrow_mut();
+        let to_base = inverse.mul(&e.matrix);
+        operands.push(std::mem::take(&mut e.paths).iter().map(|p| transform_path(p, &to_base)).collect());
+    }
+    base.borrow_mut().paths = match item.mode {
+        MergeMode::Merge => operands.into_iter().flatten().collect(),
+        MergeMode::Subtract => combine_once(item, operands, BooleanOp::Subtract),
+        MergeMode::Intersect => combine_once(item, operands, BooleanOp::Intersect),
+        MergeMode::Exclude => combine_once(item, operands, BooleanOp::Exclude),
+        _ => combine_once(item, operands, BooleanOp::Add),
+    };
+}
+
+struct Merged {
+    operands: Vec<ShapePaths>,
+    op: BooleanOp,
+    paths: ShapePaths,
+}
+
+thread_local! {
+    /// The last result of each merge. Combining costs the square of the number of edges, and
+    /// comparing what it is made from only that number. What is found is always compared, so an
+    /// entry that a closed animation left can't be mistaken for another's.
+    static MERGES: RefCell<HashMap<usize, Merged>> = RefCell::new(HashMap::new());
+}
+
+fn combine_once(item: &MergePathsShapeT, operands: Vec<ShapePaths>, op: BooleanOp) -> ShapePaths {
+    MERGES.with(|merges| {
+        let mut merges = merges.borrow_mut();
+        let place = item as *const MergePathsShapeT as usize;
+        if let Some(last) = merges.get(&place) {
+            if last.op == op && last.operands == operands {
+                return last.paths.clone();
+            }
+        }
+        let paths = combine_paths(&operands, op);
+        merges.insert(place, Merged { operands, op, paths: paths.clone() });
+        paths
+    })
+}
+
+/// Lets go of what is kept between frames.
+pub fn forget() {
+    MERGES.with(|it| it.borrow_mut().clear());
 }
 
 // ─── Repeaters ───────────────────────────────────────────────────────────

@@ -201,11 +201,22 @@ pub fn decode(data: &[u8]) -> Result<AnimationT, Problem> {
     if r.damaged {
         return Err(Problem::Damaged);
     }
-    if made.required_features.iter().flatten().any(|it| *it == Feature::Shaping) {
+    // Shaping is also what text in a box or along a path needs, and there is no text yet.
+    if made.required_features.iter().flatten().any(|it| *it == Feature::Shaping) && has_shaped_text(&made) {
         return Err(Problem::Needs("shaping"));
     }
     expand_animation(&mut made);
     Ok(made)
+}
+
+fn has_shaped_text(animation: &AnimationT) -> bool {
+    let inside = animation.precomps.iter().flatten().flat_map(|it| it.layers.iter().flatten());
+    animation.layers.iter().flatten().chain(inside).any(|layer| match &layer.content {
+        LayerContentT::TextLayer(text) => {
+            text.path.is_some() || text.documents.iter().flatten().any(|it| it.box_size.as_ref().is_some_and(|all| !all.is_empty()))
+        }
+        _ => false,
+    })
 }
 
 /// Steps per unit of a packed path coordinate.

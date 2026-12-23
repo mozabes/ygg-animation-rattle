@@ -9,6 +9,7 @@
     "bench": "node scripts/bench.mjs",
     "prove": "npm --prefix ../ygg-rattle-wasm run -s prove -- $PWD/bytes",
     "oracle": "cargo build --release --manifest-path oracle/Cargo.toml",
-    "test": "npm run rattle && npm run oracle && node --experimental-strip-types --no-warnings --test test/*.test.*"
+    "test": "npm run rattle && npm run checks && npm run oracle && node --experimental-strip-types --no-warnings --test test/*.test.*",
+    "checks": "npm --prefix ../ygg-rattle-wasm run -s build -- $PWD/app/src/checks.rt $PWD/build/checks.wasm --with bytes=$PWD/bytes/src/lib.rt --with tiny_skia_path=$PWD/stroke/src/lib.rt"
   }
 }

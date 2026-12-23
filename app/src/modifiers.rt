@@ -1,0 +1,440 @@
+//! Zig zag, offset path, pucker & bloat and twist. A port of ygg-animation's
+//! `src/player/modifiers.ts`; the first three follow lottie-web, quirks included.
+
+use std::f64::consts::PI;
+use crate::geometry::{KAPPA, Pt, js_round};
+use crate::scene::{Contour, Join};
+use crate::trig::sin_cos;
+
+fn empty(closed: bool) -> Contour {
+    Contour { closed, ..Default::default() }
+}
+
+fn push(p: &mut Contour, v: Pt, o: Pt, i: Pt) {
+    p.v.push(v);
+    p.o.push(o);
+    p.i.push(i);
+}
+
+/// Sets where the last vertex's outgoing handle is.
+fn leave_by(p: &mut Contour, o: Pt) {
+    if let Some(last) = p.o.last_mut() {
+        *last = o;
+    }
+}
+
+// ─── Cubic helpers (lottie-web's PolynomialBezier) ───────────────────────
+
+type Seg = [Pt; 4];
+
+fn float_equal(a: f64, b: f64) -> bool {
+    (a - b).abs() * 100000.0 <= a.abs().min(b.abs())
+}
+
+fn float_zero(f: f64) -> bool {
+    f.abs() <= 0.00001
+}
+
+fn point_equal(a: Pt, b: Pt) -> bool {
+    float_equal(a[0], b[0]) && float_equal(a[1], b[1])
+}
+
+fn distance(a: Pt, b: Pt) -> f64 {
+    let (x, y) = (a[0] - b[0], a[1] - b[1]);
+    (x * x + y * y).sqrt()
+}
+
+fn lerp(a: Pt, b: Pt, t: f64) -> Pt {
+    [a[0] * (1.0 - t) + b[0] * t, a[1] * (1.0 - t) + b[1] * t]
+}
+
+fn polar(p: Pt, angle: f64, length: f64) -> Pt {
+    let (s, c) = sin_cos(angle);
+    [p[0] + c * length, p[1] - s * length]
+}
+
+/// A segment whose collapsed handles are replaced by points on the chord, so it has a direction.
+fn linearized(p0: Pt, p1: Pt, p2: Pt, p3: Pt) -> Seg {
+    [
+        p0,
+        if point_equal(p0, p1) { lerp(p0, p3, 1.0 / 3.0) } else { p1 },
+        if point_equal(p2, p3) { lerp(p0, p3, 2.0 / 3.0) } else { p2 },
+        p3,
+    ]
+}
+
+/// Segment `index` of a path; `inverted` walks it backwards.
+fn segment(p: &Contour, index: usize, inverted: bool) -> Seg {
+    let next = (index + 1) % p.v.len();
+    if inverted {
+        linearized(p.v[next], p.i[next], p.o[index], p.v[index])
+    } else {
+        linearized(p.v[index], p.o[index], p.i[next], p.v[next])
+    }
+}
+
+/// Polynomial coefficients of one axis.
+fn coefficients(s: &Seg, k: usize) -> [f64; 4] {
+    [
+        -s[0][k] + 3.0 * s[1][k] - 3.0 * s[2][k] + s[3][k],
+        3.0 * s[0][k] - 6.0 * s[1][k] + 3.0 * s[2][k],
+        -3.0 * s[0][k] + 3.0 * s[1][k],
+        s[0][k],
+    ]
+}
+
+fn at(s: &Seg, t: f64) -> Pt {
+    let on = |k: usize| {
+        let [a, b, c, d] = coefficients(s, k);
+        ((a * t + b) * t + c) * t + d
+    };
+    [on(0), on(1)]
+}
+
+fn derivative(s: &Seg, t: f64) -> Pt {
+    let on = |k: usize| {
+        let [a, b, c, _] = coefficients(s, k);
+        (3.0 * t * a + 2.0 * b) * t + c
+    };
+    [on(0), on(1)]
+}
+
+fn split(s: &Seg, t: f64) -> (Seg, Seg) {
+    if t <= 0.0 {
+        return ([s[0]; 4], *s);
+    }
+    if t >= 1.0 {
+        return (*s, [s[3]; 4]);
+    }
+    let a = lerp(s[0], s[1], t);
+    let b = lerp(s[1], s[2], t);
+    let c = lerp(s[2], s[3], t);
+    let d = lerp(a, b, t);
+    let e = lerp(b, c, t);
+    let m = lerp(d, e, t);
+    (linearized(s[0], a, d, m), linearized(m, e, c, s[3]))
+}
+
+fn inflections(s: &Seg) -> Vec<f64> {
+    let [ax, bx, cx, _] = coefficients(s, 0);
+    let [ay, by, cy, _] = coefficients(s, 1);
+    let denom = ay * bx - ax * by;
+    if float_zero(denom) {
+        return Vec::new();
+    }
+    let cusp = (-0.5 * (ay * cx - ax * cy)) / denom;
+    let square = cusp * cusp - ((1.0 / 3.0) * (by * cx - bx * cy)) / denom;
+    if square < 0.0 {
+        return Vec::new();
+    }
+    let root = square.sqrt();
+    if float_zero(root) {
+        return if root > 0.0 && root < 1.0 { vec![cusp] } else { Vec::new() };
+    }
+    [cusp - root, cusp + root].into_iter().filter(|r| *r > 0.0 && *r < 1.0).collect()
+}
+
+fn extent(s: &Seg, k: usize) -> (f64, f64) {
+    let mut min = s[0][k].min(s[3][k]);
+    let mut max = s[0][k].max(s[3][k]);
+    let [a, b, c, _] = coefficients(s, k);
+    let qa = 3.0 * a;
+    let qb = 2.0 * b;
+    let disc = qb * qb - 4.0 * qa * c;
+    if qa != 0.0 && disc >= 0.0 {
+        let mid = -qb / (2.0 * qa);
+        let delta = disc.sqrt() / (2.0 * qa);
+        for t in [mid - delta, mid + delta] {
+            if t <= 0.0 || t >= 1.0 {
+                continue;
+            }
+            let v = at(s, t)[k];
+            if v < min {
+                min = v;
+            } else if v > max {
+                max = v;
+            }
+        }
+    }
+    (min, max)
+}
+
+struct Part {
+    s: Seg,
+    t1: f64,
+    t: f64,
+    t2: f64,
+    cx: f64,
+    cy: f64,
+    w: f64,
+    h: f64,
+}
+
+fn part(s: Seg, t1: f64, t2: f64) -> Part {
+    let (x0, x1) = extent(&s, 0);
+    let (y0, y1) = extent(&s, 1);
+    Part { s, t1, t2, t: (t1 + t2) / 2.0, cx: (x0 + x1) / 2.0, cy: (y0 + y1) / 2.0, w: x1 - x0, h: y1 - y0 }
+}
+
+fn halves(b: &Part) -> [Part; 2] {
+    let (l, r) = split(&b.s, 0.5);
+    [part(l, b.t1, b.t), part(r, b.t, b.t2)]
+}
+
+fn crossings(a: &Part, b: &Part, depth: u32, out: &mut Vec<(f64, f64)>) {
+    if !((a.cx - b.cx).abs() * 2.0 < a.w + b.w && (a.cy - b.cy).abs() * 2.0 < a.h + b.h) {
+        return;
+    }
+    if depth >= 7 || (a.w <= 2.0 && a.h <= 2.0 && b.w <= 2.0 && b.h <= 2.0) {
+        out.push((a.t, b.t));
+        return;
+    }
+    let (left, right) = (halves(a), halves(b));
+    for x in &left {
+        for y in &right {
+            crossings(x, y, depth + 1, out);
+        }
+    }
+}
+
+/// The first place two segments cross that is not simply the end of the first.
+fn intersection(a: &Seg, b: &Seg) -> Option<(f64, f64)> {
+    let mut found = Vec::new();
+    crossings(&part(*a, 0.0, 1.0), &part(*b, 0.0, 1.0), 0, &mut found);
+    let skip = found.first().is_some_and(|it| float_equal(it.0, 1.0)) as usize;
+    found.get(skip).copied()
+}
+
+fn line_intersection(a1: Pt, a2: Pt, b1: Pt, b2: Pt) -> Option<Pt> {
+    let cross = |p: [f64; 3], q: [f64; 3]| [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]];
+    let line = |a: Pt, b: Pt| cross([a[0], a[1], 1.0], [b[0], b[1], 1.0]);
+    let r = cross(line(a1, a2), line(b1, b2));
+    if float_zero(r[2]) { None } else { Some([r[0] / r[2], r[1] / r[2]]) }
+}
+
+// ─── Pucker & bloat ──────────────────────────────────────────────────────
+
+pub fn pucker_bloat(p: &Contour, amount: f64) -> Contour {
+    let k = amount / 100.0;
+    let n = p.v.len() as f64;
+    let (mut cx, mut cy) = (0.0, 0.0);
+    for v in &p.v {
+        cx += v[0] / n;
+        cy += v[1] / n;
+    }
+    // Vertices move toward the centre by k; handles move away by k.
+    let moved = |all: &[Pt], t: f64| -> Vec<Pt> { all.iter().map(|q| [q[0] + (cx - q[0]) * t, q[1] + (cy - q[1]) * t]).collect() };
+    Contour { closed: p.closed, v: moved(&p.v, k), o: moved(&p.o, -k), i: moved(&p.i, -k) }
+}
+
+// ─── Zig zag ─────────────────────────────────────────────────────────────
+
+/// More ridges than this on one segment is a damaged file.
+const MOST_RIDGES: f64 = 10000.0;
+
+pub fn zig_zag(p: &Contour, size: f64, ridges: f64, smooth: bool) -> Contour {
+    let n = p.v.len();
+    let mut out = empty(p.closed);
+    let count = if p.closed { n } else { n.saturating_sub(1) };
+    if count == 0 {
+        return out;
+    }
+    let frequency = js_round(ridges).max(0.0).min(MOST_RIDGES);
+    let handle = |a: Pt, b: Pt| if smooth { distance(a, b) / ((frequency + 1.0) * 2.0) } else { 0.0 };
+    let mut point = |v: Pt, angle: f64, direction: f64, out_length: f64, in_length: f64| {
+        let at = polar(v, angle, direction * size);
+        push(&mut out, at, polar(at, angle - PI / 2.0, out_length), polar(at, angle + PI / 2.0, in_length));
+    };
+    // The angle across the line that joins a vertex's neighbours, and its two handles.
+    let corner = |index: usize| {
+        let v = p.v[index % n];
+        let previous = p.v[if index == 0 { n - 1 } else { index - 1 }];
+        let next = p.v[(index + 1) % n];
+        let (dx, dy) = (next[0] - previous[0], next[1] - previous[1]);
+        let (s, c) = sin_cos(-PI * 0.5);
+        (v, -(s * dx + c * dy).atan2(c * dx - s * dy), handle(v, next), handle(v, previous))
+    };
+    let mut direction = -1.0;
+    let (v, angle, o, i) = corner(0);
+    point(v, angle, direction, o, i);
+    for k in 0..count {
+        let s = segment(p, k, false);
+        direction = -direction;
+        let length = handle(s[0], s[3]);
+        for r in 0..frequency as usize {
+            let t = (r as f64 + 1.0) / (frequency + 1.0);
+            let d = derivative(&s, t);
+            point(at(&s, t), d[0].atan2(d[1]), direction, length, length);
+            direction = -direction;
+        }
+        let (v, angle, o, i) = corner(k + 1);
+        point(v, angle, direction, o, i);
+    }
+    out
+}
+
+// ─── Offset path ─────────────────────────────────────────────────────────
+
+fn offset_line(a: Pt, b: Pt, amount: f64) -> (Pt, Pt) {
+    let angle = (b[0] - a[0]).atan2(b[1] - a[1]);
+    (polar(a, angle, amount), polar(b, angle, amount))
+}
+
+fn offset_segment(s: &Seg, amount: f64) -> Seg {
+    let (p0, a) = offset_line(s[0], s[1], amount);
+    let (b0, b1) = offset_line(s[1], s[2], amount);
+    let (c, p3) = offset_line(s[2], s[3], amount);
+    [p0, line_intersection(p0, a, b0, b1).unwrap_or(a), line_intersection(c, p3, b0, b1).unwrap_or(c), p3]
+}
+
+/// Split at inflections first, so each piece's control polygon is convex, then offset each.
+fn offset_pieces(s: &Seg, amount: f64) -> Vec<Seg> {
+    let flex = inflections(s);
+    if flex.is_empty() {
+        return vec![offset_segment(s, amount)];
+    }
+    let (left, rest) = split(s, flex[0]);
+    if flex.len() == 1 || float_equal(flex[1], 1.0) {
+        return vec![offset_segment(&left, amount), offset_segment(&rest, amount)];
+    }
+    let (mid, right) = split(&rest, (flex[1] - flex[0]) / (1.0 - flex[0]));
+    vec![offset_segment(&left, amount), offset_segment(&mid, amount), offset_segment(&right, amount)]
+}
+
+/// Cut off the parts of neighbouring runs that cross each other. A run always has a segment.
+fn prune_pair(a: &[Seg], b: &[Seg]) -> (Vec<Seg>, Vec<Seg>) {
+    let (mut out_a, mut out_b) = (a.to_vec(), b.to_vec());
+    let (end_a, end_b) = (a.len() - 1, b.len() - 1);
+    if let Some((t, u)) = intersection(&a[end_a], &b[0]) {
+        out_a[end_a] = split(&a[end_a], t).0;
+        out_b[0] = split(&b[0], u).1;
+    }
+    if a.len() > 1 && b.len() > 1 {
+        if let Some((t, u)) = intersection(&a[0], &b[end_b]) {
+            return (vec![split(&a[0], t).0], vec![split(&b[end_b], u).1]);
+        }
+    }
+    (out_a, out_b)
+}
+
+/// Join the end of one offset piece to the start of the next; returns where the outline now is.
+fn join_pieces(out: &mut Contour, a: &Seg, b: &Seg, join: Join, miter_limit: f64) -> Pt {
+    let (p0, p1) = (a[3], b[0]);
+    if join == Join::Bevel || point_equal(p0, p1) {
+        return p0;
+    }
+    if join == Join::Round {
+        let da = derivative(a, 1.0);
+        let db = derivative(b, 0.0);
+        let angle_out = -da[1].atan2(da[0]);
+        let angle_in = -db[1].atan2(db[0]) + PI;
+        let across = angle_out + PI / 2.0;
+        let radius = match line_intersection(p0, polar(p0, across, 100.0), p1, polar(p1, across, 100.0)) {
+            Some(centre) => distance(centre, p0),
+            None => distance(p0, p1) / 2.0,
+        };
+        leave_by(out, polar(p0, angle_out, 2.0 * radius * KAPPA));
+        push(out, p1, p1, polar(p1, angle_in, 2.0 * radius * KAPPA));
+        return p1;
+    }
+    let t0 = if point_equal(p0, a[2]) { a[0] } else { a[2] };
+    let t1 = if point_equal(p1, b[1]) { b[3] } else { b[1] };
+    match line_intersection(t0, p0, p1, t1) {
+        Some(hit) if distance(hit, p0) < miter_limit => {
+            push(out, hit, hit, hit);
+            hit
+        }
+        _ => p0,
+    }
+}
+
+pub fn offset_path(p: &Contour, amount: f64, join: Join, miter_limit: f64) -> Contour {
+    let mut out = empty(p.closed);
+    let n = p.v.len();
+    let count = if p.closed { n } else { n.saturating_sub(1) };
+    let mut runs: Vec<Vec<Seg>> = (0..count).map(|k| offset_pieces(&segment(p, k, false), amount)).collect();
+    // An open path is outlined on both sides: out along it and back.
+    if !p.closed {
+        runs.extend((0..count).rev().map(|k| offset_pieces(&segment(p, k, true), amount)));
+    }
+    for k in 1..runs.len() {
+        let (a, b) = prune_pair(&runs[k - 1], &runs[k]);
+        runs[k - 1] = a;
+        runs[k] = b;
+    }
+    let end = runs.len();
+    if end > 1 {
+        let (last, first) = prune_pair(&runs[end - 1], &runs[0]);
+        runs[end - 1] = last;
+        runs[0] = first;
+    }
+    let mut last_point: Option<Pt> = None;
+    let mut last_seg: Option<Seg> = None;
+    for run in &runs {
+        if let Some(last) = &last_seg {
+            last_point = Some(join_pieces(&mut out, last, &run[0], join, miter_limit));
+        }
+        last_seg = run.last().copied();
+        for s in run {
+            if last_point.is_some_and(|it| point_equal(s[0], it)) {
+                leave_by(&mut out, s[1]);
+            } else {
+                push(&mut out, s[0], s[1], s[0]);
+            }
+            push(&mut out, s[3], s[3], s[2]);
+            last_point = Some(s[3]);
+        }
+    }
+    if let Some(last) = &last_seg {
+        join_pieces(&mut out, last, &runs[0][0], join, miter_limit);
+    }
+    out
+}
+
+// ─── Twist ───────────────────────────────────────────────────────────────
+
+const TWIST_STEPS: usize = 8;
+
+/// Turn points around `centre` by `degrees` at the centre, falling off to nothing at the farthest
+/// vertex of the shape. Segments are cut into pieces first so straight edges can curl.
+pub fn twist(paths: &[Contour], degrees: f64, centre: Pt) -> Vec<Contour> {
+    let radius = paths.iter().flat_map(|p| p.v.iter()).fold(0.0f64, |most, v| most.max(distance(*v, centre)));
+    if radius == 0.0 {
+        return paths.to_vec();
+    }
+    let turn = |q: Pt| -> Pt {
+        let (s, c) = sin_cos(degrees * PI / 180.0 * (1.0 - distance(q, centre) / radius).max(0.0));
+        let (x, y) = (q[0] - centre[0], q[1] - centre[1]);
+        [centre[0] + x * c - y * s, centre[1] + x * s + y * c]
+    };
+    let one = |p: &Contour| -> Contour {
+        let n = p.v.len();
+        let count = if p.closed { n } else { n.saturating_sub(1) };
+        if count == 0 {
+            return p.clone();
+        }
+        let mut out = empty(p.closed);
+        let start = turn(p.v[0]);
+        push(&mut out, start, start, start);
+        for k in 0..count {
+            let next = (k + 1) % n;
+            let mut rest: Seg = [p.v[k], p.o[k], p.i[next], p.v[next]];
+            for step in 0..TWIST_STEPS {
+                let (piece, after) = if step == TWIST_STEPS - 1 { (rest, rest) } else { split(&rest, 1.0 / (TWIST_STEPS - step) as f64) };
+                rest = after;
+                leave_by(&mut out, turn(piece[1]));
+                push(&mut out, turn(piece[3]), turn(piece[3]), turn(piece[2]));
+            }
+        }
+        if p.closed {
+            // The last point repeats the first: fold it into it.
+            out.v.pop();
+            out.o.pop();
+            if let Some(i) = out.i.pop() {
+                out.i[0] = i;
+            }
+        }
+        out
+    };
+    paths.iter().map(one).collect()
+}

@@ -1,0 +1,342 @@
+//! Boolean operations on polygons, for merge paths. A port of ygg-animation's `src/player/boolean.ts`.
+//!
+//! This cuts every edge wherever anything meets it, then asks of each piece what the winding number
+//! is on either side. Pieces with "inside" on exactly one side are the outline of the result.
+//! Coordinates are snapped to a fine grid so that points that should coincide do.
+
+use std::collections::HashMap;
+use crate::geometry::{Pt, js_round};
+use crate::scene::Contour;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BooleanOp {
+    Add,
+    Subtract,
+    Intersect,
+    Exclude,
+}
+
+const GRID: f64 = 1024.0;
+const NEAR: f64 = 2.0 / GRID;
+/// How far, in units, a flattened curve may stray from the real one.
+const FLATNESS: f64 = 0.05;
+
+fn snap(v: f64) -> f64 {
+    js_round(v * GRID) / GRID
+}
+
+fn length(x: f64, y: f64) -> f64 {
+    (x * x + y * y).sqrt()
+}
+
+// ─── Flattening ──────────────────────────────────────────────────────────
+
+fn flatten_cubic(p0: Pt, p1: Pt, p2: Pt, p3: Pt, out: &mut Vec<Pt>, depth: u32) {
+    let (dx, dy) = (p3[0] - p0[0], p3[1] - p0[1]);
+    let chord = length(dx, dy);
+    let away = |q: Pt| {
+        let (x, y) = (q[0] - p0[0], q[1] - p0[1]);
+        if chord > 1e-9 { (x * dy - y * dx).abs() / chord } else { length(x, y) }
+    };
+    if depth >= 10 || away(p1).max(away(p2)) <= FLATNESS {
+        out.push(p3);
+        return;
+    }
+    let mid = |a: Pt, b: Pt| -> Pt { [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0] };
+    let a = mid(p0, p1);
+    let b = mid(p1, p2);
+    let c = mid(p2, p3);
+    let d = mid(a, b);
+    let e = mid(b, c);
+    let m = mid(d, e);
+    flatten_cubic(p0, a, d, m, out, depth + 1);
+    flatten_cubic(m, e, c, p3, out, depth + 1);
+}
+
+/// A path as a ring of snapped points (an open path counts as closed: it encloses an area).
+fn flatten(p: &Contour) -> Vec<Pt> {
+    let n = p.v.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let mut points = vec![p.v[0]];
+    for k in 0..if p.closed { n } else { n - 1 } {
+        let next = (k + 1) % n;
+        flatten_cubic(p.v[k], p.o[k], p.i[next], p.v[next], &mut points, 0);
+    }
+    let mut ring: Vec<Pt> = Vec::new();
+    for [x, y] in points {
+        let q = [snap(x), snap(y)];
+        if ring.last() != Some(&q) {
+            ring.push(q);
+        }
+    }
+    while ring.len() > 1 && ring.first() == ring.last() {
+        ring.pop();
+    }
+    if ring.len() >= 3 { ring } else { Vec::new() }
+}
+
+// ─── Arrangement ─────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy)]
+struct Edge {
+    a: Pt,
+    b: Pt,
+    /// Which operand's ring it came from.
+    operand: usize,
+}
+
+type Key = [u64; 2];
+/// `snap` never gives a negative zero, so equal points have equal bits.
+fn key(p: Pt) -> Key {
+    [p[0].to_bits(), p[1].to_bits()]
+}
+
+/// Where `p` falls strictly inside segment a-b (0..1), if it lies on it.
+fn on_segment(p: Pt, a: Pt, b: Pt) -> Option<f64> {
+    if p == a || p == b {
+        return None;
+    }
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let t = ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy);
+    if t <= 0.0 || t >= 1.0 {
+        return None;
+    }
+    if length(a[0] + dx * t - p[0], a[1] + dy * t - p[1]) <= NEAR { Some(t) } else { None }
+}
+
+/// Cut edges wherever another crosses or touches them, until nothing is left to cut.
+fn split_all(mut edges: Vec<Edge>) -> Vec<Edge> {
+    for _ in 0..8 {
+        let mut cuts: Vec<Vec<(f64, Pt)>> = vec![Vec::new(); edges.len()];
+        let low: Vec<f64> = edges.iter().map(|e| e.a[0].min(e.b[0])).collect();
+        let mut order: Vec<usize> = (0..edges.len()).collect();
+        order.sort_by(|i, j| low[*i].total_cmp(&low[*j]));
+        for (x, &i) in order.iter().enumerate() {
+            let e = edges[i];
+            let right = e.a[0].max(e.b[0]) + NEAR;
+            for &j in &order[x + 1..] {
+                if low[j] > right {
+                    break;
+                }
+                let f = edges[j];
+                if e.a[1].min(e.b[1]) > f.a[1].max(f.b[1]) + NEAR || f.a[1].min(f.b[1]) > e.a[1].max(e.b[1]) + NEAR {
+                    continue;
+                }
+                // An end of one lying on the other (this also covers edges that run along each other).
+                let mut touched = false;
+                for (p, target, k) in [(f.a, e, i), (f.b, e, i), (e.a, f, j), (e.b, f, j)] {
+                    if let Some(t) = on_segment(p, target.a, target.b) {
+                        cuts[k].push((t, p));
+                        touched = true;
+                    }
+                }
+                if touched {
+                    continue;
+                }
+                let (rx, ry) = (e.b[0] - e.a[0], e.b[1] - e.a[1]);
+                let (sx, sy) = (f.b[0] - f.a[0], f.b[1] - f.a[1]);
+                let denom = rx * sy - ry * sx;
+                if denom == 0.0 {
+                    continue;
+                }
+                let t = ((f.a[0] - e.a[0]) * sy - (f.a[1] - e.a[1]) * sx) / denom;
+                let u = ((f.a[0] - e.a[0]) * ry - (f.a[1] - e.a[1]) * rx) / denom;
+                if t <= 0.0 || t >= 1.0 || u <= 0.0 || u >= 1.0 {
+                    continue;
+                }
+                let p = [snap(e.a[0] + rx * t), snap(e.a[1] + ry * t)];
+                if p != e.a && p != e.b {
+                    cuts[i].push((t, p));
+                }
+                if p != f.a && p != f.b {
+                    cuts[j].push((u, p));
+                }
+            }
+        }
+        if cuts.iter().all(|c| c.is_empty()) {
+            break;
+        }
+        let mut next = Vec::new();
+        for (e, mut cuts) in edges.iter().zip(cuts) {
+            cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut from = e.a;
+            for (_, p) in cuts {
+                if p != from {
+                    next.push(Edge { a: from, b: p, operand: e.operand });
+                    from = p;
+                }
+            }
+            if from != e.b {
+                next.push(Edge { a: from, b: e.b, operand: e.operand });
+            }
+        }
+        edges = next;
+    }
+    edges
+}
+
+struct Piece {
+    a: Pt,
+    b: Pt,
+    /// Net times each operand runs along it from a to b.
+    count: Vec<i32>,
+}
+
+/// One piece per distinct segment, however many rings run along it.
+fn merge_pieces(edges: &[Edge], operands: usize) -> Vec<Piece> {
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut known: HashMap<(Key, Key), usize> = HashMap::new();
+    for e in edges {
+        let forward = e.a[0] < e.b[0] || (e.a[0] == e.b[0] && e.a[1] < e.b[1]);
+        let (a, b) = if forward { (e.a, e.b) } else { (e.b, e.a) };
+        let id = (key(a), key(b));
+        let at = match known.get(&id) {
+            Some(at) => *at,
+            None => {
+                known.insert(id, pieces.len());
+                pieces.push(Piece { a, b, count: vec![0; operands] });
+                pieces.len() - 1
+            }
+        };
+        pieces[at].count[e.operand] += if forward { 1 } else { -1 };
+    }
+    pieces.into_iter().filter(|p| p.count.iter().any(|c| *c != 0)).collect()
+}
+
+// ─── Result ──────────────────────────────────────────────────────────────
+
+fn is_inside(winding: &[i32], op: BooleanOp) -> bool {
+    let inside = winding.iter().filter(|w| **w != 0).count();
+    match op {
+        BooleanOp::Add => inside > 0,
+        BooleanOp::Subtract => inside == 1 && winding[0] != 0,
+        BooleanOp::Intersect => inside == winding.len(),
+        BooleanOp::Exclude => inside % 2 == 1,
+    }
+}
+
+/// The outline pieces of the result, each directed with the inside on the same hand.
+fn outline(pieces: &[Piece], op: BooleanOp) -> Vec<(Pt, Pt)> {
+    let mut out = Vec::new();
+    for (own_place, piece) in pieces.iter().enumerate() {
+        let (mx, my) = ((piece.a[0] + piece.b[0]) / 2.0, (piece.a[1] + piece.b[1]) / 2.0);
+        let (dx, dy) = (piece.b[0] - piece.a[0], piece.b[1] - piece.a[1]);
+        // Cast a ray from the middle of the piece along the axis it is least parallel to.
+        let along_x = dy.abs() >= dx.abs();
+        let (u, v) = if along_x { (0, 1) } else { (1, 0) };
+        let (mu, mv) = if along_x { (mx, my) } else { (my, mx) };
+        let mut winding = vec![0i32; piece.count.len()];
+        for (i, other) in pieces.iter().enumerate() {
+            if i == own_place {
+                continue;
+            }
+            let (v1, v2) = (other.a[v], other.b[v]);
+            if (v1 <= mv) == (v2 <= mv) {
+                continue;
+            }
+            let (u1, u2) = (other.a[u], other.b[u]);
+            if u1 + ((mv - v1) / (v2 - v1)) * (u2 - u1) <= mu {
+                continue;
+            }
+            // Swapping the axes mirrors the plane, which flips the sense of a crossing.
+            let sense = if (v2 > v1) == along_x { 1 } else { -1 };
+            for (w, c) in winding.iter_mut().zip(&other.count) {
+                *w += c * sense;
+            }
+        }
+        let own = if along_x { sign(dy) } else { -sign(dx) };
+        // The side the ray went, and the other.
+        let beyond = is_inside(&winding, op);
+        for (w, c) in winding.iter_mut().zip(&piece.count) {
+            *w += c * own;
+        }
+        let behind = is_inside(&winding, op);
+        if beyond == behind {
+            continue;
+        }
+        // Direct the piece so that cross(direction, toward inside) is positive.
+        let toward = if beyond { 1.0 } else { -1.0 };
+        let turn = if along_x { -dy * toward } else { dx * toward };
+        out.push(if turn > 0.0 { (piece.a, piece.b) } else { (piece.b, piece.a) });
+    }
+    out
+}
+
+fn sign(v: f64) -> i32 {
+    if v > 0.0 {
+        1
+    } else if v < 0.0 {
+        -1
+    } else {
+        0
+    }
+}
+
+/// Join directed pieces into rings, turning as tightly as possible where several meet.
+fn rings(edges: &[(Pt, Pt)]) -> Vec<Vec<Pt>> {
+    let mut from: HashMap<Key, Vec<usize>> = HashMap::new();
+    for (i, (a, _)) in edges.iter().enumerate() {
+        from.entry(key(*a)).or_default().push(i);
+    }
+    let mut used = vec![false; edges.len()];
+    let mut out = Vec::new();
+    for start in 0..edges.len() {
+        if used[start] {
+            continue;
+        }
+        let mut ring: Vec<Pt> = Vec::new();
+        let mut at = Some(start);
+        while let Some(i) = at {
+            if used[i] {
+                break;
+            }
+            used[i] = true;
+            let (a, b) = edges[i];
+            ring.push(a);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            at = None;
+            let mut best_turn = f64::NEG_INFINITY;
+            for &i in from.get(&key(b)).map(|it| it.as_slice()).unwrap_or(&[]) {
+                if used[i] && i != start {
+                    continue;
+                }
+                let (ex, ey) = (edges[i].1[0] - b[0], edges[i].1[1] - b[1]);
+                let turn = (dx * ey - dy * ex).atan2(dx * ex + dy * ey);
+                if turn > best_turn {
+                    best_turn = turn;
+                    at = Some(i);
+                }
+            }
+        }
+        // Drop points in the middle of straight runs (left over from the cutting).
+        let n = ring.len();
+        let clean: Vec<Pt> = (0..n)
+            .filter(|&i| {
+                let (a, p, b) = (ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n]);
+                ((p[0] - a[0]) * (b[1] - p[1]) - (p[1] - a[1]) * (b[0] - p[0])).abs() > 1e-9
+            })
+            .map(|i| ring[i])
+            .collect();
+        if clean.len() >= 3 {
+            out.push(clean);
+        }
+    }
+    out
+}
+
+/// Merge paths on bezier paths: `operands[0]` is the one subtracted from.
+pub fn combine_paths(operands: &[Vec<Contour>], op: BooleanOp) -> Vec<Contour> {
+    let mut edges = Vec::new();
+    for (operand, paths) in operands.iter().enumerate() {
+        for path in paths {
+            let ring = flatten(path);
+            for i in 0..ring.len() {
+                edges.push(Edge { a: ring[i], b: ring[(i + 1) % ring.len()], operand });
+            }
+        }
+    }
+    let pieces = merge_pieces(&split_all(edges), operands.len());
+    rings(&outline(&pieces, op)).into_iter().map(|ring| Contour { closed: true, v: ring.clone(), o: ring.clone(), i: ring }).collect()
+}
