@@ -33,14 +33,12 @@ for (const name of files) {
     const at = frames(animation);
     const theirs = oracle("scene", path, ...at).trimEnd().split("\n");
     if (theirs.length === 1) {
-      // This runtime has the shape modifiers and the feather, which the Rust one refuses.
-      const isMore = ["feather", "merge-paths", "offset-path", "pucker-bloat", "twist", "zig-zag"].some((it) => name.includes(it));
-      assert.equal(player.problem, isMore ? "" : theirs[0]);
+      assert.equal(player.problem, theirs[0]);
       return;
     }
     assert.ok(player.animation() === animation, "reads as another animation");
     at.forEach((frame, i) => {
-      const most = difference(player.scene(Number(frame)).replaceAll(" feather: 0.0,", ""), theirs[i]);
+      const most = difference(player.scene(Number(frame)), theirs[i]);
       assert.ok(most !== null && most < 1e-6, `frame ${frame} differs: ${most ?? "another structure"}`);
     });
   });

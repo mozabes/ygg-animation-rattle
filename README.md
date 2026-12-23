@@ -20,8 +20,7 @@ It needs `../ygg-rattle-wasm` with a built Rattle compiler where that repo expec
 
 ## What it draws
 
-Everything the Rust runtime does, and also zig zag, offset path, pucker & bloat, twist, merge paths,
-mask feather and masks that shrink.
+Everything the Rust runtime does.
 
 Not yet:
 
@@ -35,10 +34,12 @@ Not yet:
 ## How it is checked
 
 - **Reading:** all 64 samples read as the same animation as in Rust, character for character.
-- **Working out frames:** ten frames each of the 56 samples that the Rust runtime takes, against it.
+- **Working out frames:** ten frames each of the 62 samples that the Rust runtime takes, against it.
 - **Modifiers:** 300 random paths for each, against the TypeScript functions.
 - **Pictures:** 42 samples against ygg-animation's golden frames, and the real, showcase and motion
   files against the TypeScript player. `real/banner` isn't compared, because it has text.
+- **Playing:** a frame that was played up to against the same frame drawn first, at three sizes, since
+  much is kept from one frame to the next.
 - **Damaged files:** 6,000 of them. Each is read or refused, and none crashes the reader.
 
 ## What is proved
@@ -74,22 +75,39 @@ What the proof leaves out:
 
 `app/src/main.rt` is what the page gets. `app/src/checks.rt` is the same with printing, for the tests.
 
+## How a frame is drawn
+
+- **Shapes** go to the GPU as corners, and the shader makes triangles of them. A shape that isn't convex
+  is counted in the stencil first. Shapes that don't overlap share a call.
+- **Clips and plain masks** are bits of the stencil, so they need no surface and no pass of their own.
+- **Soft masks, mattes, filters and blend modes** need surfaces. Each is only as large as what is on it.
+- **What stays the same is kept:** layers without keyframes, shapes without keyframes, their outlines and
+  their lengths. A frame then only moves the points.
+
 ## Speed
 
-Milliseconds a frame until the GPU is done, on this desktop in headless Chromium, 1280x720, with
-ygg-animation's heavy scenes. Runs differ by a few ms.
+Milliseconds a frame until the GPU is done, and in brackets the player's own code. On this desktop in
+headless Chromium, with an AMD Radeon RX 5700 XT. Runs differ by a few ms. `npm run stress` makes the
+first eight, and the rest are ygg-animation's heavy scenes and real files.
 
 | Scene | Rattle | Rust (wasm) | TypeScript |
 |---|---|---|---|
-| gradient-0200 | 8.0 | 11.1 | 22.8 |
-| gradient-1000 | 28.2 | 36.1 | 51.7 |
-| morph-0200 | 6.0 | 6.1 | 15.6 |
-| morph-1000 | 15.1 | 19.8 | 25.2 |
-| overlap-0100 | 4.2 | 4.5 | 8.9 |
-| overlap-0400 | 11.9 | 8.9 | 11.6 |
-| swarm-0500 | 7.0 | 6.6 | 11.1 |
-| swarm-2000 | 13.5 | 14.3 | 22.4 |
-| swarm-8000 | 46.2 | 51.4 | 70.9 |
+| bent | 32.5 (27.0) | 41.0 (31.9) | 112.5 (83.2) |
+| confetti | 27.8 (22.7) | 181.7 (99.6) | 158.3 (100.3) |
+| cutouts | 17.8 (15.1) | 26.4 (18.6) | 187.4 (169.8) |
+| jellies | 9.9 (6.8) | 12.3 (6.4) | 26.2 (6.6) |
+| mandala | 14.7 (11.4) | 27.7 (21.5) | 59.5 (21.8) |
+| nebula | 5.0 (1.3) | 10.4 (5.3) | 17.8 (1.5) |
+| portholes | 19.4 (2.8) | 125.2 (15.7) | 18.4 (9.0) |
+| ribbons | 16.8 (11.9) | 25.7 (17.1) | 17.7 (5.2) |
+| gradient-1000 | 7.8 (4.2) | 37.1 (21.6) | 62.2 (14.9) |
+| morph-1000 | 7.3 (4.0) | 17.4 (7.3) | 23.4 (6.3) |
+| overlap-0400 | 6.1 (2.4) | 9.5 (4.7) | 18.5 (2.7) |
+| swarm-8000 | 18.6 (14.3) | 51.6 (40.3) | 76.5 (35.3) |
+| monster | 7.0 (2.1) | 92.4 (15.7) | 21.1 (2.8) |
+| navidad | 5.1 (0.8) | 65.4 (7.3) | 31.9 (1.4) |
+| ripple | 3.9 (0.9) | 38.8 (7.0) | 8.3 (4.1) |
+| adrock | 3.9 (0.8) | 4.9 (1.1) | 10.5 (0.8) |
 
-In small scenes the TypeScript player's own code takes less time than this one's, since the browser
-does its drawing later.
+In small scenes much of the time is the wait for the GPU, which is about 3 ms here for any player.
+`player.wasm` is 4.2 MB, or 1.7 MB gzipped.
