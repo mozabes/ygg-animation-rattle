@@ -1,0 +1,576 @@
+//! Turns a scene into the list of passes that draws it, with no GPU involved. `gpu.rt` then runs
+//! the list.
+//!
+//! Fills are stencil, then cover: a polygon goes into the stencil as triangle fans, and then a box
+//! draws the paint wherever the stencil is set. A convex polygon can't overlap itself, so it is
+//! drawn straight away, and a run of those is one call. Layers, clips, masks, mattes and blend
+//! modes draw to surfaces of their own, which are then put on each other.
+
+use crate::affine::Affine;
+use crate::outline::Outline;
+use crate::scene::*;
+use std::collections::HashMap;
+
+/// Rows of the ramp texture, one for each gradient. The last color stands in past that.
+pub const RAMP_ROWS: usize = 2048;
+/// Past this many rows, the next frame starts them again.
+const RAMP_KEPT: usize = 1024;
+/// The numbers in one block of `params`, since WebGPU wants uniforms at multiples of 256 bytes.
+pub const BLOCK: usize = 64;
+/// A sigma less than this many pixels blurs nothing.
+const SHARP: f32 = 0.05;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Fill {
+    /// Into the stencil, for either rule, and then the paint.
+    CountNonZero,
+    CoverNonZero,
+    CountEvenOdd,
+    CoverEvenOdd,
+    Convex,
+}
+
+/// How one surface goes on another.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Put {
+    Over,
+    /// Keeps what is under it, and only that.
+    Inside,
+    Outside,
+    Either,
+    /// Takes the place of what is there, by a blend mode that the shader works out.
+    Blend,
+    /// Through a perspective matrix.
+    Warp,
+    Blur,
+}
+
+pub struct Run {
+    pub fill: Fill,
+    pub first: u32,
+    pub count: u32,
+}
+
+pub enum Step {
+    Clear { on: usize },
+    Fill { on: usize, clear: bool, runs: (usize, usize) },
+    /// `params` is a block, and `backdrop` another surface that the shader reads.
+    Put { put: Put, on: usize, clear: bool, from: usize, backdrop: Option<usize>, params: usize },
+    /// A picture's `corners` start at this vertex.
+    Picture { on: usize, clear: bool, picture: usize, level: usize, params: usize, first: u32 },
+    Copy { from: usize, to: usize },
+}
+
+/// Something of a size to draw on.
+pub struct Surface {
+    pub size: (u32, u32),
+    /// Only copied to, and never drawn on.
+    pub is_copy: bool,
+    taken: bool,
+    /// Whether this frame has used it.
+    used: bool,
+    /// Whether it still has to be cleared.
+    fresh: bool,
+}
+
+/// How wide a picture is, and how many times it has been halved.
+#[derive(Clone, Copy, Default)]
+pub struct PictureSize {
+    pub width: u32,
+    pub levels: usize,
+}
+
+pub struct Plan {
+    pub steps: Vec<Step>,
+    pub runs: Vec<Run>,
+    /// A place, and the number of the shape in `shapes`.
+    pub vertices: Vec<[u32; 3]>,
+    /// What `fill.wgsl` calls `Draw`.
+    pub shapes: Vec<[f32; 20]>,
+    pub params: Vec<[f32; BLOCK]>,
+    /// A place, and where it is in the picture.
+    pub corners: Vec<[f32; 4]>,
+    pub surfaces: Vec<Surface>,
+    /// The ramp texture's rows, 256 pixels each, and how many of them the GPU has.
+    pub ramps: Vec<u8>,
+    pub ramps_sent: usize,
+    ramp_of: HashMap<Vec<u32>, usize>,
+    size: (u32, u32),
+    outline: Outline,
+}
+
+impl Plan {
+    pub fn new() -> Plan {
+        Plan {
+            steps: Vec::new(), runs: Vec::new(), vertices: Vec::new(), shapes: Vec::new(), params: Vec::new(), corners: Vec::new(),
+            surfaces: Vec::new(), ramps: Vec::new(), ramps_sent: 0, ramp_of: HashMap::new(), size: (0, 0), outline: Outline::new(),
+        }
+    }
+
+    /// Plans a frame, and returns the surface that it ends up on. Surfaces that the last frame
+    /// didn't use are dropped, so their numbers change here and only here.
+    pub fn frame(&mut self, scene: &Scene, pictures: &[PictureSize]) -> usize {
+        self.steps.clear();
+        self.runs.clear();
+        self.vertices.clear();
+        self.shapes.clear();
+        self.params.clear();
+        self.corners.clear();
+        if self.ramps.len() / 1024 > RAMP_KEPT {
+            self.ramps.clear();
+            self.ramp_of.clear();
+            self.ramps_sent = 0;
+        }
+        for it in &mut self.surfaces {
+            it.used = false;
+            it.taken = false;
+        }
+        self.size = (scene.width.max(1), scene.height.max(1));
+        let root = self.take();
+        self.nodes(root, &scene.nodes, pictures);
+        self.read(root);
+        root
+    }
+
+    /// Which surfaces to keep for the next frame.
+    pub fn used(&self, surface: usize) -> bool {
+        self.surfaces[surface].used
+    }
+
+    // ─── Surfaces ────────────────────────────────────────────────────────
+
+    fn take_kind(&mut self, is_copy: bool) -> usize {
+        let found = self.surfaces.iter().position(|it| !it.taken && it.size == self.size && it.is_copy == is_copy);
+        let i = found.unwrap_or_else(|| {
+            self.surfaces.push(Surface { size: self.size, is_copy, taken: false, used: false, fresh: false });
+            self.surfaces.len() - 1
+        });
+        let it = &mut self.surfaces[i];
+        it.taken = true;
+        it.used = true;
+        it.fresh = true;
+        i
+    }
+
+    /// An empty surface.
+    fn take(&mut self) -> usize {
+        self.take_kind(false)
+    }
+
+    fn give_back(&mut self, surface: usize) {
+        self.surfaces[surface].taken = false;
+    }
+
+    /// Whether the pass that is about to draw on it should clear it first.
+    fn clears(&mut self, surface: usize) -> bool {
+        std::mem::replace(&mut self.surfaces[surface].fresh, false)
+    }
+
+    /// Before a surface is read, it has to have something on it.
+    fn read(&mut self, surface: usize) {
+        if self.clears(surface) {
+            self.steps.push(Step::Clear { on: surface });
+        }
+    }
+
+    // ─── Nodes ───────────────────────────────────────────────────────────
+
+    fn nodes(&mut self, on: usize, nodes: &[Node], pictures: &[PictureSize]) {
+        let mut from = self.runs.len();
+        for node in nodes {
+            if let Node::Draw(d) = node {
+                if d.blend == Blend::Normal && !matches!(d.shape, Shape::Image { .. }) {
+                    self.shape(d);
+                    continue;
+                }
+            }
+            self.flush(on, from);
+            match node {
+                Node::Draw(d) if d.blend != Blend::Normal => {
+                    let own = self.take();
+                    if let Shape::Image { index, w, h } = d.shape {
+                        self.picture(own, d, index, w, h, pictures);
+                    } else {
+                        let from = self.runs.len();
+                        self.shape(d);
+                        self.flush(own, from);
+                    }
+                    self.composite(on, own, 1.0, d.blend, 0.0);
+                    self.give_back(own);
+                }
+                Node::Draw(d) => {
+                    if let Shape::Image { index, w, h } = d.shape {
+                        self.picture(on, d, index, w, h, pictures);
+                    }
+                }
+                Node::Clip(c) => {
+                    let own = self.take();
+                    self.nodes(own, &c.body, pictures);
+                    let mask = self.take();
+                    self.outline.clear();
+                    self.outline.fill(&c.contours, &c.transform);
+                    self.white(mask);
+                    self.put(Put::Inside, own, mask, [1.0, 0.0, 0.0, 0.0, 0.0]);
+                    self.give_back(mask);
+                    self.composite(on, own, 1.0, Blend::Normal, 0.0);
+                    self.give_back(own);
+                }
+                Node::Isolated(it) => self.isolated(on, it, pictures),
+                Node::Plane(plane) => {
+                    let own = self.take();
+                    self.nodes(own, &plane.body, pictures);
+                    let m = &plane.matrix;
+                    let mut params = [0.0f32; BLOCK];
+                    for i in 0..3 {
+                        for j in 0..3 {
+                            params[4 * i + j] = m[3 * j + i] as f32;
+                        }
+                    }
+                    params[12] = self.size.0 as f32;
+                    params[13] = self.size.1 as f32;
+                    params[14] = plane.width as f32;
+                    params[15] = plane.height as f32;
+                    self.pass(Put::Warp, on, own, None, params);
+                    self.give_back(own);
+                }
+                // The page's own content goes there, and it isn't drawn here.
+                Node::Slot(_) => {}
+            }
+            from = self.runs.len();
+        }
+        self.flush(on, from);
+    }
+
+    fn isolated(&mut self, on: usize, it: &Isolated, pictures: &[PictureSize]) {
+        let opacity = it.opacity.clamp(0.0, 1.0);
+        if !it.filters.is_empty() {
+            // Filters take in what is just outside the picture, so they get a larger surface. Its
+            // size goes in steps, so that a blur that changes doesn't need a new one each frame.
+            let reach = it.filters.iter().map(|it| it.reach()).sum::<f32>().ceil() as u32;
+            let pad = reach.div_ceil(32) * 32;
+            let mut node = [Node::Isolated(it.clone())];
+            if pad > 0 && translate(&mut node, pad as f64, pad as f64) {
+                if let Node::Isolated(moved) = &node[0] {
+                    let size = self.size;
+                    self.size = (size.0 + 2 * pad, size.1 + 2 * pad);
+                    let own = self.alone(moved, pictures);
+                    self.size = size;
+                    self.composite(on, own, opacity, it.blend, pad as f32);
+                    self.give_back(own);
+                    return;
+                }
+            }
+        }
+        let own = self.alone(it, pictures);
+        self.composite(on, own, opacity, it.blend, 0.0);
+        self.give_back(own);
+    }
+
+    /// A layer by itself: what is in it, then its masks, filters and matte.
+    fn alone(&mut self, it: &Isolated, pictures: &[PictureSize]) -> usize {
+        let mut own = self.take();
+        self.nodes(own, &it.body, pictures);
+        if !it.masks.is_empty() {
+            let all = self.take();
+            if matches!(it.masks[0].mode, MaskMode::Subtract | MaskMode::Intersect) {
+                self.outline.clear();
+                self.outline.rect(self.size.0 as f64, self.size.1 as f64, &Affine::IDENTITY);
+                self.white(all);
+            }
+            for mask in &it.masks {
+                let one = self.take();
+                if let Some(c) = &mask.contour {
+                    self.outline.clear();
+                    self.outline.fill(std::slice::from_ref(c), &mask.transform);
+                    if mask.expansion > 0.0 {
+                        // To grow it, its outline is added as a stroke of twice the width.
+                        let style = StrokeStyle { width: mask.expansion * 2.0, cap: Cap::Butt, join: Join::Round, miter_limit: None, dash: None };
+                        self.outline.stroke(std::slice::from_ref(c), &style, &mask.transform);
+                    }
+                    self.white(one);
+                }
+                let put = match mask.mode {
+                    MaskMode::Add => Put::Over,
+                    MaskMode::Subtract => Put::Outside,
+                    MaskMode::Intersect => Put::Inside,
+                    MaskMode::Difference => Put::Either,
+                };
+                self.put(put, all, one, [mask.opacity.clamp(0.0, 1.0), 0.0, mask.inverted as u32 as f32, 0.0, 0.0]);
+                self.give_back(one);
+            }
+            self.put(Put::Inside, own, all, [1.0, 0.0, 0.0, 0.0, 0.0]);
+            self.give_back(all);
+        }
+        for filter in &it.filters {
+            own = self.filter(own, filter);
+        }
+        if let Some(matte) = &it.matte {
+            let source = self.take();
+            self.nodes(source, &matte.source, pictures);
+            let (put, luma, inverted) = match matte.kind {
+                MatteKind::Alpha => (Put::Inside, 0.0, 0.0),
+                MatteKind::InvertedAlpha => (Put::Outside, 0.0, 0.0),
+                MatteKind::Luma => (Put::Inside, 1.0, 0.0),
+                MatteKind::InvertedLuma => (Put::Inside, 1.0, 1.0),
+            };
+            self.put(put, own, source, [1.0, luma, inverted, 0.0, 0.0]);
+            self.give_back(source);
+        }
+        own
+    }
+
+    /// Returns the surface that has the result, and gives back the other if it is a new one.
+    fn filter(&mut self, own: usize, filter: &Filter) -> usize {
+        let start = |numbers: &[f32]| {
+            let mut params = [0.0f32; BLOCK];
+            params[..numbers.len()].copy_from_slice(numbers);
+            params
+        };
+        match *filter {
+            Filter::Blur { sx, sy } => {
+                let mut own = own;
+                for (x, y, sigma) in [(1.0, 0.0, sx), (0.0, 1.0, sy)] {
+                    if sigma > SHARP {
+                        let next = self.take();
+                        self.pass(Put::Blur, next, own, None, start(&[x, y, sigma]));
+                        self.give_back(own);
+                        own = next;
+                    }
+                }
+                own
+            }
+            Filter::Shadow { rgba: [r, g, b, a], sigma, dx, dy } => {
+                let mut shadow = self.take();
+                self.pass(Put::Blur, shadow, own, None, start(&[0.0, 0.0, 0.0, 1.0, r * a, g * a, b * a, a, dx, dy]));
+                shadow = self.filter(shadow, &Filter::Blur { sx: sigma, sy: sigma });
+                self.put(Put::Over, shadow, own, [1.0, 0.0, 0.0, 0.0, 0.0]);
+                self.give_back(own);
+                shadow
+            }
+        }
+    }
+
+    // ─── Shapes ──────────────────────────────────────────────────────────
+
+    fn shape(&mut self, d: &Draw) {
+        self.outline.clear();
+        let mut even_odd = false;
+        match &d.shape {
+            Shape::Fill { contours, rule } => {
+                even_odd = *rule == FillRule::EvenOdd;
+                self.outline.fill(contours, &d.transform);
+            }
+            Shape::Stroke { contours, style } => self.outline.stroke(contours, style, &d.transform),
+            Shape::Rect { w, h } => self.outline.rect(*w, *h, &d.transform),
+            Shape::Image { .. } => return,
+        }
+        if let Some(paint) = self.paint(d) {
+            self.outlined(even_odd, paint);
+        }
+    }
+
+    /// Fills `outline` with a paint.
+    fn outlined(&mut self, even_odd: bool, paint: [f32; 20]) {
+        let Some([x0, y0, x1, y1]) = self.outline.bounds() else { return };
+        // Nothing of it would show.
+        if x1 < 0.0 || y1 < 0.0 || x0 > self.size.0 as f32 || y0 > self.size.1 as f32 {
+            return;
+        }
+        let shape = self.shapes.len() as u32;
+        let first = self.vertices.len() as u32;
+        self.outline.triangles(&mut self.vertices, shape);
+        let end = self.vertices.len() as u32;
+        if end == first {
+            return;
+        }
+        self.shapes.push(paint);
+        if self.outline.is_convex() {
+            self.run(Fill::Convex, first, end - first);
+            return;
+        }
+        let corner = |x: f32, y: f32| [x.to_bits(), y.to_bits(), shape];
+        let (x0, y0, x1, y1) = (x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0);
+        self.vertices.extend_from_slice(&[corner(x0, y0), corner(x1, y0), corner(x1, y1), corner(x0, y0), corner(x1, y1), corner(x0, y1)]);
+        let (count, cover) = if even_odd { (Fill::CountEvenOdd, Fill::CoverEvenOdd) } else { (Fill::CountNonZero, Fill::CoverNonZero) };
+        self.run(count, first, end - first);
+        self.run(cover, end, 6);
+    }
+
+    fn run(&mut self, fill: Fill, first: u32, count: u32) {
+        self.runs.push(Run { fill, first, count });
+    }
+
+    /// Fills `outline` with white on a surface of its own, for a mask.
+    fn white(&mut self, on: usize) {
+        let from = self.runs.len();
+        self.outlined(false, self.solid([1.0; 4], 1.0));
+        self.flush(on, from);
+    }
+
+    /// One pass for the runs since `from`.
+    fn flush(&mut self, on: usize, from: usize) {
+        if self.runs.len() > from {
+            // Convex shapes next to each other are one call. Their order is still the painter's.
+            let mut kept = from;
+            for i in from + 1..self.runs.len() {
+                let Run { fill, first, count } = self.runs[i];
+                if fill == Fill::Convex && self.runs[kept].fill == Fill::Convex && self.runs[kept].first + self.runs[kept].count == first {
+                    self.runs[kept].count += count;
+                } else {
+                    kept += 1;
+                    self.runs[kept] = Run { fill, first, count };
+                }
+            }
+            self.runs.truncate(kept + 1);
+            let clear = self.clears(on);
+            self.steps.push(Step::Fill { on, clear, runs: (from, self.runs.len()) });
+        }
+    }
+
+    fn solid(&self, [r, g, b, a]: [f32; 4], alpha: f32) -> [f32; 20] {
+        let a = a * alpha;
+        let mut out = [0.0f32; 20];
+        out[8] = r * a;
+        out[9] = g * a;
+        out[10] = b * a;
+        out[11] = a;
+        out[17] = alpha;
+        out[18] = self.size.0 as f32;
+        out[19] = self.size.1 as f32;
+        out
+    }
+
+    fn paint(&mut self, d: &Draw) -> Option<[f32; 20]> {
+        let alpha = d.alpha.clamp(0.0, 1.0);
+        let stops = match &d.paint {
+            Paint::Solid([r, g, b]) => return Some(self.solid([*r as f32 / 255.0, *g as f32 / 255.0, *b as f32 / 255.0, 1.0], alpha)),
+            Paint::Linear { stops, .. } | Paint::Radial { stops, .. } => stops,
+        };
+        if stops.len() < 2 {
+            return stops.first().map(|it| self.solid(it.rgba, alpha));
+        }
+        let inverse = d.transform.invert()?;
+        let Some(row) = self.ramp(stops) else {
+            return Some(self.solid(stops[stops.len() - 1].rgba, alpha));
+        };
+        let mut out = self.solid([0.0; 4], alpha);
+        let matrix = [inverse.a, inverse.b, inverse.c, inverse.d, inverse.e, inverse.f];
+        for i in 0..6 {
+            out[i] = matrix[i] as f32;
+        }
+        out[7] = row as f32;
+        let (kind, ends) = match &d.paint {
+            Paint::Radial { focal, center, radius, .. } => {
+                out[16] = *radius as f32;
+                (2.0, [focal[0], focal[1], center[0], center[1]])
+            }
+            Paint::Linear { from, to, .. } => (1.0, [from[0], from[1], to[0], to[1]]),
+            Paint::Solid(_) => (0.0, [0.0; 4]),
+        };
+        out[6] = kind;
+        for i in 0..4 {
+            out[12 + i] = ends[i] as f32;
+        }
+        Some(out)
+    }
+
+    /// The row of the ramp texture that has these stops.
+    fn ramp(&mut self, stops: &[Stop]) -> Option<usize> {
+        let mut key = Vec::with_capacity(5 * stops.len());
+        for it in stops {
+            key.push(it.position.to_bits());
+            for part in it.rgba {
+                key.push(part.to_bits());
+            }
+        }
+        if let Some(row) = self.ramp_of.get(&key) {
+            return Some(*row);
+        }
+        let row = self.ramps.len() / 1024;
+        if row == RAMP_ROWS {
+            return None;
+        }
+        for i in 0..256 {
+            for part in color_at(stops, i as f32 / 255.0) {
+                self.ramps.push((part.clamp(0.0, 1.0) * 255.0).round() as u8);
+            }
+        }
+        self.ramp_of.insert(key, row);
+        Some(row)
+    }
+
+    // ─── Whole surfaces ──────────────────────────────────────────────────
+
+    fn pass(&mut self, put: Put, on: usize, from: usize, backdrop: Option<usize>, params: [f32; BLOCK]) {
+        self.read(from);
+        let clear = self.clears(on);
+        self.params.push(params);
+        self.steps.push(Step::Put { put, on, clear, from, backdrop, params: self.params.len() - 1 });
+    }
+
+    /// The numbers are the opacity, whether brightness counts as coverage, whether coverage is
+    /// turned around, the blend mode, and how far in the margin of `from` ends.
+    fn put_over(&mut self, put: Put, on: usize, from: usize, backdrop: Option<usize>, [opacity, luma, inverted, mode, pad]: [f32; 5]) {
+        let mut params = [0.0f32; BLOCK];
+        params[..6].copy_from_slice(&[opacity, luma, inverted, mode, pad, pad]);
+        self.pass(put, on, from, backdrop, params);
+    }
+
+    fn put(&mut self, put: Put, on: usize, from: usize, numbers: [f32; 5]) {
+        self.put_over(put, on, from, None, numbers);
+    }
+
+    fn composite(&mut self, on: usize, from: usize, opacity: f32, blend: Blend, pad: f32) {
+        if blend == Blend::Normal {
+            self.put(Put::Over, on, from, [opacity, 0.0, 0.0, 0.0, pad]);
+            return;
+        }
+        // The shader needs what is there, and a pass can't read what it draws on.
+        self.read(on);
+        let copy = self.take_kind(true);
+        self.surfaces[copy].fresh = false;
+        self.steps.push(Step::Copy { from: on, to: copy });
+        self.put_over(Put::Blend, on, from, Some(copy), [opacity, 0.0, 0.0, blend as u32 as f32, pad]);
+        self.give_back(copy);
+    }
+
+    fn picture(&mut self, on: usize, d: &Draw, index: usize, w: f64, h: f64, pictures: &[PictureSize]) {
+        let Some(size) = pictures.get(index).copied() else { return };
+        if size.levels == 0 {
+            return;
+        }
+        // A picture at less than half its size is drawn from a halved copy, or it would flicker.
+        let shown = (d.transform.a * d.transform.d - d.transform.b * d.transform.c).abs().sqrt() * w;
+        let ratio = if shown > 0.0 { size.width as f64 / shown } else { 1.0 };
+        let level = if ratio >= 2.0 { ratio.log2().floor() as usize } else { 0 };
+        let first = self.corners.len() as u32;
+        for [u, v] in [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0], [1.0, 1.0], [0.0, 1.0]] {
+            let [x, y] = d.transform.apply(u * w, v * h);
+            self.corners.push([x as f32, y as f32, u as f32, v as f32]);
+        }
+        let mut params = [0.0f32; BLOCK];
+        params[..3].copy_from_slice(&[self.size.0 as f32, self.size.1 as f32, d.alpha.clamp(0.0, 1.0)]);
+        self.params.push(params);
+        let clear = self.clears(on);
+        self.steps.push(Step::Picture { on, clear, picture: index, level: level.min(size.levels - 1), params: self.params.len() - 1, first });
+    }
+}
+
+/// The color at a place from 0 to 1.
+fn color_at(stops: &[Stop], t: f32) -> [f32; 4] {
+    if t <= stops[0].position {
+        return stops[0].rgba;
+    }
+    for k in 1..stops.len() {
+        if t <= stops[k].position {
+            let (a, b) = (stops[k - 1], stops[k]);
+            let f = if b.position > a.position { (t - a.position) / (b.position - a.position) } else { 1.0 };
+            let mut out = [0.0f32; 4];
+            for i in 0..4 {
+                out[i] = a.rgba[i] + (b.rgba[i] - a.rgba[i]) * f;
+            }
+            return out;
+        }
+    }
+    stops[stops.len() - 1].rgba
+}

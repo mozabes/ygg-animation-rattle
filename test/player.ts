@@ -7,22 +7,24 @@ const HERE = join(import.meta.dirname, "..");
 export const SAMPLES = join(HERE, "../ygg-animation/samples");
 const module = new WebAssembly.Module(readFileSync(join(HERE, "public/player.wasm")));
 
-export function start() {
+/** Reads a file into a player. `problem` is why it can't be, if it can't. */
+export function open(bytes: Uint8Array) {
   const printed: Uint8Array[] = [];
   const host = createHost({ write: (_: number, part: Uint8Array) => printed.push(part) });
-  const env = new Proxy({}, { get: (_, name) => () => { throw new Error(`${String(name)} needs a GPU`); }, has: () => true });
-  const { exports } = new WebAssembly.Instance(module, { rattle: host.rattle, env });
-  const its = exports as any;
+  let its: any, problem = "";
+  const own: Record<string, unknown> = {
+    js_problem: (at: number, size: number) => void (problem = Buffer.from(its.memory.buffer, at, size).toString()),
+  };
+  const env = new Proxy(own, { get: (_, name: string) => own[name] ?? (() => { throw new Error(`${name} needs a GPU`); }), has: () => true });
+  its = new WebAssembly.Instance(module, { rattle: host.rattle, env }).exports;
   host.attach(its.memory);
+  const room = its.room(bytes.length);
+  new Uint8Array(its.memory.buffer, its.room_at(room), bytes.length).set(bytes);
+  const player = its.open(room);
+  const said = (print: () => void) => (print(), Buffer.concat(printed.splice(0)).toString().trimEnd());
   return {
-    its,
-    /** What it has printed since the last time. */
-    printed: () => Buffer.concat(printed.splice(0)).toString(),
-    /** Puts a file in its memory. */
-    file(bytes: Uint8Array) {
-      const room = its.room(bytes.length);
-      new Uint8Array(its.memory.buffer, Number(its.room_at(room)), bytes.length).set(bytes);
-      return room;
-    },
+    problem,
+    animation: () => said(() => its.print(player)),
+    scene: (frame: number) => said(() => its.print_scene(player, frame)),
   };
 }

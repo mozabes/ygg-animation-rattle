@@ -1,0 +1,291 @@
+//! Turns shapes into polygons in device pixels, which is what the GPU gets. Strokes and dashes
+//! first become outlines, with tiny-skia's own code.
+
+use crate::affine::Affine;
+use crate::scene::{Cap, Contour, Join, StrokeStyle};
+use tiny_skia_path as sk;
+
+/// How far a line may be from the curve it stands for, in pixels.
+const TOLERANCE: f32 = 0.04;
+
+type Point = [f32; 2];
+
+/// Polygons, one after the other in one list.
+pub struct Outline {
+    points: Vec<Point>,
+    /// Where each polygon ends.
+    ends: Vec<usize>,
+}
+
+fn cubic(out: &mut Vec<Point>, p0: Point, p1: Point, p2: Point, p3: Point) {
+    let bend = |a: Point, b: Point, c: Point| {
+        let (x, y) = (a[0] - 2.0 * b[0] + c[0], a[1] - 2.0 * b[1] + c[1]);
+        x * x + y * y
+    };
+    let most = bend(p0, p1, p2).max(bend(p1, p2, p3)).sqrt();
+    let n = ((0.75 * most / TOLERANCE).sqrt().ceil() as usize).clamp(1, 256);
+    for k in 1..n {
+        let t = k as f32 / n as f32;
+        let u = 1.0 - t;
+        let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+        out.push([a * p0[0] + b * p1[0] + c * p2[0] + d * p3[0], a * p0[1] + b * p1[1] + c * p2[1] + d * p3[1]]);
+    }
+    out.push(p3);
+}
+
+impl Outline {
+    pub fn new() -> Outline {
+        Outline { points: Vec::new(), ends: Vec::new() }
+    }
+
+    pub fn clear(&mut self) {
+        self.points.clear();
+        self.ends.clear();
+    }
+
+    /// Ends a polygon. One of a single point covers nothing.
+    fn end(&mut self) {
+        let start = self.ends.last().copied().unwrap_or(0);
+        if self.points.len() - start >= 2 {
+            self.ends.push(self.points.len());
+        } else {
+            self.points.truncate(start);
+        }
+    }
+
+    /// Adds contours under `m`. Each is closed, as a fill closes its subpaths.
+    pub fn fill(&mut self, contours: &[Contour], m: &Affine) {
+        let place = |q: [f64; 2]| {
+            let [x, y] = m.apply(q[0], q[1]);
+            [x as f32, y as f32]
+        };
+        for c in contours {
+            let n = c.v.len();
+            if n < 2 {
+                continue;
+            }
+            let first = place(c.v[0]);
+            let mut last = first;
+            self.points.push(first);
+            for k in 1..n {
+                let next = place(c.v[k]);
+                cubic(&mut self.points, last, place(c.o[k - 1]), place(c.i[k]), next);
+                last = next;
+            }
+            if c.closed {
+                cubic(&mut self.points, last, place(c.o[n - 1]), place(c.i[0]), first);
+            }
+            self.end();
+        }
+    }
+
+    pub fn rect(&mut self, w: f64, h: f64, m: &Affine) {
+        for [x, y] in [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]] {
+            let [x, y] = m.apply(x, y);
+            self.points.push([x as f32, y as f32]);
+        }
+        self.end();
+    }
+
+    /// Adds a stroke's outline, to be filled non-zero.
+    pub fn stroke(&mut self, contours: &[Contour], style: &StrokeStyle, m: &Affine) {
+        let Some(path) = path_of(contours) else { return };
+        let scale = ((m.a * m.d - m.b * m.c).abs().sqrt() as f32).max(1e-3);
+        let stroke = sk::Stroke {
+            width: style.width as f32,
+            miter_limit: style.miter_limit.unwrap_or(10.0) as f32,
+            line_cap: match style.cap {
+                Cap::Butt => sk::LineCap::Butt,
+                Cap::Round => sk::LineCap::Round,
+                Cap::Square => sk::LineCap::Square,
+            },
+            line_join: match style.join {
+                Join::Miter => sk::LineJoin::Miter,
+                Join::Round => sk::LineJoin::Round,
+                Join::Bevel => sk::LineJoin::Bevel,
+            },
+            dash: None,
+        };
+        let mut dash = None;
+        if let Some((array, offset)) = &style.dash {
+            let mut array: Vec<f32> = array.iter().map(|v| *v as f32).collect();
+            if array.len() % 2 == 1 {
+                array.extend_from_within(..);
+            }
+            dash = sk::StrokeDash::new(array, *offset as f32);
+        }
+        let path = match dash {
+            Some(dash) => match path.dash(&dash, scale) {
+                Some(it) => it,
+                None => return,
+            },
+            None => path,
+        };
+        let Some(outline) = path.stroke(&stroke, scale) else { return };
+        self.path(&outline, m);
+    }
+
+    fn path(&mut self, path: &sk::Path, m: &Affine) {
+        let [a, b, c, d, e, f] = [m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32];
+        let place = |p: sk::Point| [a * p.x + c * p.y + e, b * p.x + d * p.y + f];
+        let mut last = [0.0f32; 2];
+        for segment in path.segments() {
+            match segment {
+                sk::PathSegment::MoveTo(p) => {
+                    self.end();
+                    last = place(p);
+                    self.points.push(last);
+                }
+                sk::PathSegment::LineTo(p) => {
+                    last = place(p);
+                    self.points.push(last);
+                }
+                sk::PathSegment::QuadTo(q, p) => {
+                    let (q, p) = (place(q), place(p));
+                    let third = |from: Point| [from[0] + 2.0 / 3.0 * (q[0] - from[0]), from[1] + 2.0 / 3.0 * (q[1] - from[1])];
+                    cubic(&mut self.points, last, third(last), third(p), p);
+                    last = p;
+                }
+                sk::PathSegment::CubicTo(q, r, p) => {
+                    let p = place(p);
+                    cubic(&mut self.points, last, place(q), place(r), p);
+                    last = p;
+                }
+                sk::PathSegment::Close => self.end(),
+            }
+        }
+        self.end();
+    }
+
+    /// The smallest box around it all, `None` if it is empty or a point is nowhere.
+    pub fn bounds(&self) -> Option<[f32; 4]> {
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for q in &self.points {
+            if !(q[0].is_finite() && q[1].is_finite()) {
+                return None;
+            }
+            x0 = x0.min(q[0]);
+            y0 = y0.min(q[1]);
+            x1 = x1.max(q[0]);
+            y1 = y1.max(q[1]);
+        }
+        if x0 > x1 { None } else { Some([x0, y0, x1, y1]) }
+    }
+
+    /// Adds its triangles, each vertex with the number of its shape. A polygon is a fan from its
+    /// first point, which the stencil makes right for any shape.
+    pub fn triangles(&self, out: &mut Vec<[u32; 3]>, shape: u32) {
+        let vertex = |q: Point| [q[0].to_bits(), q[1].to_bits(), shape];
+        let mut start = 0;
+        for &end in &self.ends {
+            let polygon = &self.points[start..end];
+            start = end;
+            if polygon.len() < 3 {
+                continue;
+            }
+            let first = vertex(polygon[0]);
+            let mut before = vertex(polygon[1]);
+            for &q in &polygon[2..] {
+                let next = vertex(q);
+                out.push(first);
+                out.push(before);
+                out.push(next);
+                before = next;
+            }
+        }
+    }
+
+    /// Whether it is one polygon where every turn goes the same way, once around.
+    pub fn is_convex(&self) -> bool {
+        // Closer points than this are one point: where flattened curves meet there are slivers
+        // whose direction is only rounding.
+        const NEAR: f32 = 0.01;
+        if self.ends.len() != 1 {
+            return false;
+        }
+        let apart = |a: Point, b: Point| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() > NEAR;
+        let first = self.points[0];
+        let (mut last, mut edge, mut first_edge) = (first, [0.0f32; 2], [0.0f32; 2]);
+        let mut turns = Turns { sign: 0.0, x_flips: 0, last_x: 0.0 };
+        let mut edges = 0;
+        for &q in &self.points[1..] {
+            // The end may be the start again.
+            if !apart(last, q) {
+                continue;
+            }
+            let next = [q[0] - last[0], q[1] - last[1]];
+            if edges == 0 {
+                first_edge = next;
+            } else if !turns.join(edge, next) {
+                return false;
+            }
+            edge = next;
+            edges += 1;
+            last = q;
+        }
+        if edges < 2 {
+            return false;
+        }
+        if apart(last, first) {
+            let next = [first[0] - last[0], first[1] - last[1]];
+            if !turns.join(edge, next) {
+                return false;
+            }
+            edge = next;
+            edges += 1;
+        }
+        edges >= 3 && turns.join(edge, first_edge) && turns.sign != 0.0 && turns.x_flips <= 2
+    }
+}
+
+/// What is known of a polygon's turns so far.
+struct Turns {
+    sign: f32,
+    /// How often its x direction has turned around: twice for a loop, and more for a spiral or star.
+    x_flips: u32,
+    last_x: f32,
+}
+
+impl Turns {
+    fn join(&mut self, e: Point, f: Point) -> bool {
+        let cross = e[0] * f[1] - e[1] * f[0];
+        let lengths = (e[0] * e[0] + e[1] * e[1]) * (f[0] * f[0] + f[1] * f[1]);
+        // A joint that is almost straight has no direction to trust.
+        if cross * cross > 4e-6 * lengths {
+            let sign = cross.signum();
+            if self.sign != 0.0 && sign != self.sign {
+                return false;
+            }
+            self.sign = sign;
+        } else if e[0] * f[0] + e[1] * f[1] < 0.0 {
+            return false;
+        }
+        if e[0].abs() > 0.01 {
+            let x = e[0].signum();
+            if self.last_x != 0.0 && x != self.last_x {
+                self.x_flips += 1;
+            }
+            self.last_x = x;
+        }
+        true
+    }
+}
+
+fn path_of(contours: &[Contour]) -> Option<sk::Path> {
+    let mut path = sk::PathBuilder::new();
+    for c in contours {
+        let n = c.v.len();
+        if n == 0 {
+            continue;
+        }
+        path.move_to(c.v[0][0] as f32, c.v[0][1] as f32);
+        for k in 1..=(if c.closed { n } else { n - 1 }) {
+            let (a, b, p) = (c.o[k - 1], c.i[k % n], c.v[k % n]);
+            path.cubic_to(a[0] as f32, a[1] as f32, b[0] as f32, b[1] as f32, p[0] as f32, p[1] as f32);
+        }
+        if c.closed {
+            path.close();
+        }
+    }
+    path.finish()
+}

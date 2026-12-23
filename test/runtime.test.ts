@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { SAMPLES, start } from "./player.ts";
+import { open, SAMPLES } from "./player.ts";
 
 const ORACLE = join(import.meta.dirname, "../oracle/target/release/oracle");
 const oracle = (...args: string[]) => execFileSync(ORACLE, args, { encoding: "utf8", maxBuffer: 1 << 30 });
@@ -28,19 +28,18 @@ function difference(a: string, b: string): number | null {
 for (const name of files) {
   test(name, () => {
     const path = join(SAMPLES, name);
-    const player = start();
-    const file = player.file(readFileSync(path));
-    player.its.dump(file);
-    const animation = oracle("animation", path);
-    assert.ok(player.printed() === animation, "reads as another animation");
-
+    const player = open(readFileSync(path));
+    const animation = oracle("animation", path).trimEnd();
     const at = frames(animation);
     const theirs = oracle("scene", path, ...at).trimEnd().split("\n");
-    // Files that Rust refuses: it says so once.
-    if (theirs.length === 1) return;
+    // Files that need what neither can draw.
+    if (theirs.length === 1) {
+      assert.equal(player.problem, theirs[0]);
+      return;
+    }
+    assert.ok(player.animation() === animation, "reads as another animation");
     at.forEach((frame, i) => {
-      player.its.dump_scene(file, Number(frame));
-      const most = difference(player.printed().trimEnd(), theirs[i]);
+      const most = difference(player.scene(Number(frame)), theirs[i]);
       assert.ok(most !== null && most < 1e-6, `frame ${frame} differs: ${most ?? "another structure"}`);
     });
   });

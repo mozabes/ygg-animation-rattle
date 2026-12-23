@@ -1,0 +1,131 @@
+// The few types that tiny-skia-path takes from the strict-num crate (MIT, Yevhenii Reizner):
+// numbers that are known to be finite, above 0, or from 0 to 1.
+
+/// A number that is finite.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FiniteF32(f32);
+
+impl FiniteF32 {
+    pub fn new(n: f32) -> Option<Self> {
+        if n.is_finite() { Some(FiniteF32(n)) } else { None }
+    }
+
+    /// # Safety
+    /// The number has to be finite.
+    pub const unsafe fn new_unchecked(n: f32) -> Self {
+        FiniteF32(n)
+    }
+
+    pub const fn get(&self) -> f32 {
+        self.0
+    }
+}
+
+/// A number that is above 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NonZeroPositiveF32(f32);
+
+impl NonZeroPositiveF32 {
+    pub fn new(n: f32) -> Option<Self> {
+        if n.is_finite() && n > 0.0 { Some(NonZeroPositiveF32(n)) } else { None }
+    }
+
+    /// # Safety
+    /// The number has to be above 0.
+    pub const unsafe fn new_unchecked(n: f32) -> Self {
+        NonZeroPositiveF32(n)
+    }
+
+    pub const fn get(&self) -> f32 {
+        self.0
+    }
+}
+
+/// A number that is from 0 to 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NormalizedF32(f32);
+
+impl NormalizedF32 {
+    pub fn new(n: f32) -> Option<Self> {
+        if n >= 0.0 && n <= 1.0 { Some(NormalizedF32(n)) } else { None }
+    }
+
+    /// # Safety
+    /// The number has to be from 0 to 1.
+    pub const unsafe fn new_unchecked(n: f32) -> Self {
+        NormalizedF32(n)
+    }
+
+    pub const fn get(&self) -> f32 {
+        self.0
+    }
+}
+
+impl NormalizedF32 {
+    pub const ZERO: Self = NormalizedF32(0.0);
+    pub const ONE: Self = NormalizedF32(1.0);
+
+    pub fn new_clamped(n: f32) -> Self {
+        NormalizedF32(if n.is_finite() { n.clamp(0.0, 1.0) } else { 0.0 })
+    }
+}
+
+impl Eq for FiniteF32 {}
+
+impl PartialOrd for FiniteF32 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for FiniteF32 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl std::hash::Hash for FiniteF32 {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
+}
+
+impl Eq for NonZeroPositiveF32 {}
+
+impl PartialOrd for NonZeroPositiveF32 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for NonZeroPositiveF32 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl std::hash::Hash for NonZeroPositiveF32 {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
+}
+
+impl Eq for NormalizedF32 {}
+
+impl PartialOrd for NormalizedF32 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for NormalizedF32 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl std::hash::Hash for NormalizedF32 {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
+}

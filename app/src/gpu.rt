@@ -1,0 +1,318 @@
+//! Runs a plan on the GPU.
+
+use crate::plan::{BLOCK, Fill, PictureSize, Plan, Put, RAMP_ROWS, Step};
+use crate::scene::Scene;
+use std::collections::HashMap;
+use ygg_web::gpu::{
+    Attribute, BindGroup, Binding, Buffer, Commands, Factor, Format, Item, Layout, Options, Pass, Pipeline, Sampler, Shader, Stencil,
+    Target, Texture, Usage,
+};
+
+/// The most that WebGPU has everywhere.
+const SAMPLES: u32 = 4;
+const EMPTY: [f32; 4] = [0.0; 4];
+/// Bytes from one block of params to the next.
+const STRIDE: u32 = 4 * BLOCK as u32;
+/// Bytes of a block that a shader may read.
+const SEEN: u32 = 64;
+
+/// A buffer that gets a larger one when it is full.
+struct Room {
+    buffer: Buffer,
+    size: usize,
+    usage: Usage,
+}
+
+impl Room {
+    fn new(usage: Usage) -> Room {
+        Room { buffer: Buffer::new(1024, usage), size: 1024, usage }
+    }
+
+    /// Returns whether it had to make another.
+    fn write<T: Copy>(&mut self, items: &[T]) -> bool {
+        let size = items.len() * size_of::<T>();
+        let grows = size > self.size;
+        if grows {
+            self.size = size.next_power_of_two();
+            self.buffer = Buffer::new(self.size, self.usage);
+        }
+        if size > 0 {
+            self.buffer.write(items);
+        }
+        grows
+    }
+}
+
+/// A surface's textures. One that is only copied to has no `samples`.
+struct Canvas {
+    samples: Option<Texture>,
+    pixels: Texture,
+}
+
+struct Pipelines {
+    count_non_zero: Pipeline,
+    cover_non_zero: Pipeline,
+    count_even_odd: Pipeline,
+    cover_even_odd: Pipeline,
+    convex: Pipeline,
+    over: Pipeline,
+    inside: Pipeline,
+    outside: Pipeline,
+    either: Pipeline,
+    blend: Pipeline,
+    warp: Pipeline,
+    blur: Pipeline,
+    picture: Pipeline,
+    show: Pipeline,
+}
+
+/// What a bind group for a whole surface reads, so that it is only made once.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Reads {
+    from: usize,
+    backdrop: Option<usize>,
+    is_blur: bool,
+    smooth: bool,
+}
+
+pub struct Renderer {
+    plan: Plan,
+    pipelines: Pipelines,
+    fill_layout: Layout,
+    put_layout: Layout,
+    blur_layout: Layout,
+    smooth: Sampler,
+    exact: Sampler,
+    ramp: Texture,
+    vertices: Room,
+    corners: Room,
+    shapes: Room,
+    params: Room,
+    fill_group: Option<BindGroup>,
+    groups: HashMap<Reads, BindGroup>,
+    canvases: Vec<Canvas>,
+    /// One for each size.
+    stencils: Vec<Texture>,
+    /// Each picture of the file, then halved again and again.
+    pictures: Vec<Vec<Texture>>,
+    sizes: Vec<PictureSize>,
+}
+
+impl Renderer {
+    pub fn new(pictures: usize) -> Renderer {
+        let uniform = Binding::UniformAt(SEEN);
+        let fill_layout = Layout::new(&[Binding::Storage, Binding::Sampler, Binding::Texture]);
+        let put_layout = Layout::new(&[uniform, Binding::Sampler, Binding::Texture, Binding::Texture]);
+        let blur_layout = Layout::new(&[uniform, Binding::TextureLoad]);
+
+        let place = Attribute { slot: 0, count: 2, integers: false, offset: 0, stride: 12, per_instance: false };
+        let shape = Attribute { count: 1, integers: true, offset: 8, ..place };
+        let fill_shader = Shader::new(include_str!("fill.wgsl"));
+        let over = Some((Factor::One, Factor::OneMinusSourceAlpha));
+        let plain = Options { fragment: "fragment", format: Format::Rgba8, samples: SAMPLES, blend: over, writes_color: true, stencil: None };
+        let fill = |stencil, writes_color| {
+            Pipeline::with(&fill_shader, &fill_layout, &[place, shape], Options { stencil: Some(stencil), writes_color, blend: if writes_color { over } else { None }, ..plain })
+        };
+        let blit_shader = Shader::new(include_str!("blit.wgsl"));
+        let blit = |blend| Pipeline::with(&blit_shader, &put_layout, &[], Options { blend: Some(blend), ..plain });
+        let corner = Attribute { stride: 16, ..place };
+        let pipelines = Pipelines {
+            count_non_zero: fill(Stencil::Count, false),
+            cover_non_zero: fill(Stencil::Take(0xff), true),
+            count_even_odd: fill(Stencil::Invert, false),
+            cover_even_odd: fill(Stencil::Take(1), true),
+            convex: fill(Stencil::Keep, true),
+            over: blit((Factor::One, Factor::OneMinusSourceAlpha)),
+            inside: blit((Factor::Zero, Factor::SourceAlpha)),
+            outside: blit((Factor::Zero, Factor::OneMinusSourceAlpha)),
+            either: blit((Factor::OneMinusTargetAlpha, Factor::OneMinusSourceAlpha)),
+            blend: Pipeline::with(&blit_shader, &put_layout, &[], Options { fragment: "blend", blend: None, ..plain }),
+            warp: Pipeline::with(&Shader::new(include_str!("warp.wgsl")), &put_layout, &[], plain),
+            blur: Pipeline::with(&Shader::new(include_str!("blur.wgsl")), &blur_layout, &[], Options { blend: None, ..plain }),
+            picture: Pipeline::with(&Shader::new(include_str!("image.wgsl")), &put_layout, &[corner, Attribute { offset: 8, ..corner }], plain),
+            show: Pipeline::with(&blit_shader, &put_layout, &[], Options { format: Format::Canvas, samples: 1, blend: None, ..plain }),
+        };
+        Renderer {
+            plan: Plan::new(), pipelines, fill_layout, put_layout, blur_layout,
+            smooth: Sampler::new(true), exact: Sampler::new(false),
+            ramp: Texture::new(256, RAMP_ROWS as u32, Format::Rgba8, 1),
+            vertices: Room::new(Usage::Vertex), corners: Room::new(Usage::Vertex), shapes: Room::new(Usage::Storage), params: Room::new(Usage::Uniform),
+            fill_group: None, groups: HashMap::new(), canvases: Vec::new(), stencils: Vec::new(),
+            pictures: (0..pictures).map(|_| Vec::new()).collect(), sizes: vec![PictureSize::default(); pictures],
+        }
+    }
+
+    /// Gives it a picture of the file, or the next smaller copy of one.
+    pub fn add_picture(&mut self, index: usize, texture: Texture) {
+        if self.pictures[index].is_empty() {
+            self.sizes[index].width = texture.width;
+        }
+        self.pictures[index].push(texture);
+        self.sizes[index].levels += 1;
+    }
+
+    pub fn draw(&mut self, scene: &Scene) {
+        self.drop_unused();
+        let root = self.plan.frame(scene, &self.sizes);
+        self.plan.params.push(show_params());
+        self.upload();
+        self.make_surfaces();
+        self.make_groups(root);
+
+        let mut commands = Commands::begin();
+        for step in &self.plan.steps {
+            self.step(&mut commands, step);
+        }
+        let mut pass = commands.pass(Target { color: None, resolve: None, clear: Some(EMPTY), stencil: None });
+        pass.pipeline(&self.pipelines.show);
+        pass.bind_at(&self.groups[&Reads { from: root, backdrop: None, is_blur: false, smooth: false }], (self.plan.params.len() as u32 - 1) * STRIDE);
+        pass.draw(3, 1);
+        drop(pass);
+        commands.submit();
+    }
+
+    fn upload(&mut self) {
+        let plan = &mut self.plan;
+        self.vertices.write(&plan.vertices);
+        self.corners.write(&plan.corners);
+        if self.shapes.write(&plan.shapes) || self.fill_group.is_none() {
+            self.fill_group = Some(BindGroup::of(&self.fill_layout, &[Item::Buffer(&self.shapes.buffer), Item::Sampler(&self.smooth), Item::Texture(&self.ramp)]));
+        }
+        if self.params.write(&plan.params) {
+            self.groups.clear();
+        }
+        if plan.ramps.len() > plan.ramps_sent {
+            self.ramp.write(&plan.ramps);
+            plan.ramps_sent = plan.ramps.len();
+        }
+    }
+
+    // ─── Surfaces ────────────────────────────────────────────────────────
+
+    /// Drops the surfaces that the last frame had no use for. After a change of size, that is all
+    /// of the old ones.
+    fn drop_unused(&mut self) {
+        if (0..self.canvases.len()).all(|i| self.plan.used(i)) {
+            return;
+        }
+        for i in (0..self.canvases.len()).rev() {
+            if !self.plan.used(i) {
+                self.canvases.remove(i);
+                self.plan.surfaces.remove(i);
+            }
+        }
+        let surfaces = &self.plan.surfaces;
+        self.stencils.retain(|it| surfaces.iter().any(|surface| surface.size == (it.width, it.height)));
+        self.groups.clear();
+    }
+
+    fn make_surfaces(&mut self) {
+        for i in self.canvases.len()..self.plan.surfaces.len() {
+            let surface = &self.plan.surfaces[i];
+            let (width, height) = surface.size;
+            let samples = if surface.is_copy { None } else { Some(Texture::new(width, height, Format::Rgba8, SAMPLES)) };
+            self.canvases.push(Canvas { samples, pixels: Texture::new(width, height, Format::Rgba8, 1) });
+            if !self.stencils.iter().any(|it| (it.width, it.height) == surface.size) {
+                self.stencils.push(Texture::new(width, height, Format::Stencil8, SAMPLES));
+            }
+        }
+    }
+
+    fn make_groups(&mut self, root: usize) {
+        self.make_group(Reads { from: root, backdrop: None, is_blur: false, smooth: false });
+        for i in 0..self.plan.steps.len() {
+            if let Step::Put { put, from, backdrop, .. } = self.plan.steps[i] {
+                self.make_group(reads(put, from, backdrop));
+            }
+        }
+    }
+
+    fn make_group(&mut self, reads: Reads) {
+        if self.groups.contains_key(&reads) {
+            return;
+        }
+        let params = Item::Part(&self.params.buffer, SEEN);
+        let from = &self.canvases[reads.from].pixels;
+        let group = if reads.is_blur {
+            BindGroup::of(&self.blur_layout, &[params, Item::Texture(from)])
+        } else {
+            let backdrop = &self.canvases[reads.backdrop.unwrap_or(reads.from)].pixels;
+            let sampler = if reads.smooth { &self.smooth } else { &self.exact };
+            BindGroup::of(&self.put_layout, &[params, Item::Sampler(sampler), Item::Texture(from), Item::Texture(backdrop)])
+        };
+        self.groups.insert(reads, group);
+    }
+
+    // ─── Steps ───────────────────────────────────────────────────────────
+
+    fn open(&self, commands: &mut Commands, on: usize, clear: bool, stencil: bool) -> Pass {
+        let canvas = &self.canvases[on];
+        let size = self.plan.surfaces[on].size;
+        let stencil = if stencil { self.stencils.iter().find(|it| (it.width, it.height) == size) } else { None };
+        commands.pass(Target { color: canvas.samples.as_ref(), resolve: Some(&canvas.pixels), clear: if clear { Some(EMPTY) } else { None }, stencil })
+    }
+
+    fn step(&self, commands: &mut Commands, step: &Step) {
+        match *step {
+            Step::Clear { on } => drop(self.open(commands, on, true, false)),
+            Step::Copy { from, to } => commands.copy(&self.canvases[from].pixels, &self.canvases[to].pixels),
+            Step::Fill { on, clear, runs: (from, to) } => {
+                let mut pass = self.open(commands, on, clear, true);
+                pass.vertices(0, &self.vertices.buffer);
+                if let Some(group) = &self.fill_group {
+                    pass.bind(group);
+                }
+                let mut last = None;
+                for run in &self.plan.runs[from..to] {
+                    if last != Some(run.fill) {
+                        pass.pipeline(match run.fill {
+                            Fill::CountNonZero => &self.pipelines.count_non_zero,
+                            Fill::CoverNonZero => &self.pipelines.cover_non_zero,
+                            Fill::CountEvenOdd => &self.pipelines.count_even_odd,
+                            Fill::CoverEvenOdd => &self.pipelines.cover_even_odd,
+                            Fill::Convex => &self.pipelines.convex,
+                        });
+                        last = Some(run.fill);
+                    }
+                    pass.draw_from(run.first, run.count);
+                }
+            }
+            Step::Put { put, on, clear, from, backdrop, params } => {
+                let mut pass = self.open(commands, on, clear, false);
+                pass.pipeline(match put {
+                    Put::Over => &self.pipelines.over,
+                    Put::Inside => &self.pipelines.inside,
+                    Put::Outside => &self.pipelines.outside,
+                    Put::Either => &self.pipelines.either,
+                    Put::Blend => &self.pipelines.blend,
+                    Put::Warp => &self.pipelines.warp,
+                    Put::Blur => &self.pipelines.blur,
+                });
+                pass.bind_at(&self.groups[&reads(put, from, backdrop)], params as u32 * STRIDE);
+                pass.draw(if put == Put::Warp { 6 } else { 3 }, 1);
+            }
+            Step::Picture { on, clear, picture, level, params, first } => {
+                let texture = &self.pictures[picture][level];
+                let group = BindGroup::of(&self.put_layout, &[
+                    Item::Part(&self.params.buffer, SEEN), Item::Sampler(&self.smooth), Item::Texture(texture), Item::Texture(texture),
+                ]);
+                let mut pass = self.open(commands, on, clear, false);
+                pass.pipeline(&self.pipelines.picture);
+                pass.vertices(0, &self.corners.buffer);
+                pass.bind_at(&group, params as u32 * STRIDE);
+                pass.draw_from(first, 6);
+            }
+        }
+    }
+}
+
+fn reads(put: Put, from: usize, backdrop: Option<usize>) -> Reads {
+    Reads { from, backdrop, is_blur: put == Put::Blur, smooth: put == Put::Warp }
+}
+
+/// The surface as it is.
+fn show_params() -> [f32; BLOCK] {
+    let mut out = [0.0f32; BLOCK];
+    out[0] = 1.0;
+    out
+}

@@ -201,6 +201,9 @@ pub fn decode(data: &[u8]) -> Result<AnimationT, Problem> {
     if r.damaged {
         return Err(Problem::Damaged);
     }
+    if made.required_features.iter().flatten().any(|it| *it == Feature::Shaping) {
+        return Err(Problem::Needs("shaping"));
+    }
     expand_animation(&mut made);
     Ok(made)
 }
