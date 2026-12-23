@@ -130,8 +130,9 @@ pub fn polystar_path(
     let dir = if direction == 3 { -1.0 } else { 1.0 };
     let mut ang = -PI / 2.0 + rotation;
     let add = |p: &mut Contour, ang: f64, rad: f64, roundness: f64, perim: f64| {
-        let mut x = rad * ang.cos();
-        let mut y = rad * ang.sin();
+        let (sin, cos) = crate::trig::sin_cos(ang);
+        let mut x = rad * cos;
+        let mut y = rad * sin;
         let len = (x * x + y * y).sqrt();
         let ox = if len == 0.0 { 0.0 } else { y / len };
         let oy = if len == 0.0 { 0.0 } else { -x / len };

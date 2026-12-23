@@ -6,11 +6,13 @@ import { openPair, type Facts, type Pair, type Times } from './pair';
 import styles from './page.module.css';
 
 const files = import.meta.glob<string>('../../ygg-animation/samples/**/*.yggab', { query: '?url', import: 'default', eager: true });
-const samples = Object.entries(files).map(([path, url]) => {
-  const [, folder = 'features', name] = path.match(/samples\/(?:(\w+)\/)?([^/]+)\.yggab$/)!;
+// `npm run stress` makes these.
+const heavy = import.meta.glob<string>('../build/stress/*.yggab', { query: '?url', import: 'default', eager: true });
+const samples = Object.entries({ ...files, ...heavy }).map(([path, url]) => {
+  const [, folder = 'features', name] = path.match(/(?:samples|build)\/(?:(\w+)\/)?([^/]+)\.yggab$/)!;
   return { id: `${folder}/${name}`, folder, name: name.replace(/^f-/, '').replaceAll(/[-_]/g, ' '), url };
 });
-const FOLDERS = { showcase: 'Showcase', real: 'Real files', motion: 'Motion', features: 'One feature each' };
+const FOLDERS = { showcase: 'Showcase', real: 'Real files', motion: 'Motion', stress: 'Stress tests', features: 'One feature each' };
 
 function App() {
   const [id, setId] = useState('showcase/aurora');

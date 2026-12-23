@@ -53,6 +53,73 @@ pub struct Run {
     pub count: u32,
 }
 
+/// Pixels of a tile's side, as a power of two. Shapes that share no tile can't overlap.
+const TILE: u32 = 4;
+
+/// Up to this many shapes that need the stencil, sorting them costs more than the calls it saves.
+const FEW: usize = 16;
+
+/// A shape that waits for its pass.
+struct Waiting {
+    /// The triangles in `loose`. After them, a shape that needs the stencil has the 6 of its box.
+    first: u32,
+    count: u32,
+    is_convex: bool,
+    even_odd: bool,
+    bounds: [f32; 4],
+    turn: u32,
+}
+
+/// `to.extend_from_slice(from)` in one copy. Rattle's own clones one item after the other.
+fn append(to: &mut Vec<[u32; 3]>, from: &[[u32; 3]]) {
+    to.reserve(from.len());
+    let end = to.len();
+    // The room is there, and the two are different lists.
+    unsafe {
+        std::ptr::copy_nonoverlapping(from.as_ptr(), to.as_mut_ptr().add(end), from.len());
+        to.set_len(end + from.len());
+    }
+}
+
+/// Puts shapes that don't overlap together, so that a few calls draw many of them. Each gets the
+/// earliest turn that is after everything below it. Even turns are for shapes that go through the
+/// stencil, which must not overlap in one turn. Odd ones are for convex shapes, which may: a call
+/// draws them in their order.
+struct Turns {
+    waiting: Vec<Waiting>,
+    /// The last turn at each tile.
+    tiles: Vec<u32>,
+    loose: Vec<[u32; 3]>,
+}
+
+impl Turns {
+    /// Gives each shape its turn, and returns the last one.
+    fn assign(&mut self, size: (u32, u32)) -> u32 {
+        let (wide, high) = ((size.0 >> TILE) as usize + 1, (size.1 >> TILE) as usize + 1);
+        self.tiles.clear();
+        self.tiles.resize(wide * high, 0);
+        let mut last = 0;
+        for it in &mut self.waiting {
+            // A pixel more on each side, as the box that covers it has.
+            let tile = |at: f32, most: usize| ((at.max(0.0) as usize) >> TILE).min(most - 1);
+            let (x0, x1) = (tile(it.bounds[0] - 1.0, wide), tile(it.bounds[2] + 1.0, wide));
+            let (y0, y1) = (tile(it.bounds[1] - 1.0, high), tile(it.bounds[3] + 1.0, high));
+            let mut below = 0;
+            for y in y0..=y1 {
+                for &turn in &self.tiles[y * wide + x0..=y * wide + x1] {
+                    below = below.max(turn);
+                }
+            }
+            it.turn = if it.is_convex { below | 1 } else { (below / 2 + 1) * 2 };
+            for y in y0..=y1 {
+                self.tiles[y * wide + x0..=y * wide + x1].fill(it.turn);
+            }
+            last = last.max(it.turn);
+        }
+        last
+    }
+}
+
 pub enum Step {
     Clear { on: usize },
     Fill { on: usize, clear: bool, runs: (usize, usize) },
@@ -99,6 +166,8 @@ pub struct Plan {
     ramp_of: HashMap<Vec<u32>, usize>,
     size: (u32, u32),
     outline: Outline,
+    /// Empty, except between two passes.
+    turns: Turns,
 }
 
 impl Plan {
@@ -106,6 +175,7 @@ impl Plan {
         Plan {
             steps: Vec::new(), runs: Vec::new(), vertices: Vec::new(), shapes: Vec::new(), params: Vec::new(), corners: Vec::new(),
             surfaces: Vec::new(), ramps: Vec::new(), ramps_sent: 0, ramp_of: HashMap::new(), size: (0, 0), outline: Outline::new(),
+            turns: Turns { waiting: Vec::new(), tiles: Vec::new(), loose: Vec::new() },
         }
     }
 
@@ -179,7 +249,6 @@ impl Plan {
     // ─── Nodes ───────────────────────────────────────────────────────────
 
     fn nodes(&mut self, on: usize, nodes: &[Node], pictures: &[PictureSize]) {
-        let mut from = self.runs.len();
         for node in nodes {
             if let Node::Draw(d) = node {
                 if d.blend == Blend::Normal && !matches!(d.shape, Shape::Image { .. }) {
@@ -187,16 +256,15 @@ impl Plan {
                     continue;
                 }
             }
-            self.flush(on, from);
+            self.flush(on);
             match node {
                 Node::Draw(d) if d.blend != Blend::Normal => {
                     let own = self.take();
                     if let Shape::Image { index, w, h } = d.shape {
                         self.picture(own, d, index, w, h, pictures);
                     } else {
-                        let from = self.runs.len();
                         self.shape(d);
-                        self.flush(own, from);
+                        self.flush(own);
                     }
                     self.composite(on, own, 1.0, d.blend, 0.0);
                     self.give_back(own);
@@ -239,9 +307,8 @@ impl Plan {
                 // The page's own content goes there, and it isn't drawn here.
                 Node::Slot(_) => {}
             }
-            from = self.runs.len();
         }
-        self.flush(on, from);
+        self.flush(on);
     }
 
     fn isolated(&mut self, on: usize, it: &Isolated, pictures: &[PictureSize]) {
@@ -407,53 +474,111 @@ impl Plan {
             return;
         }
         let shape = self.shapes.len() as u32;
-        let first = self.vertices.len() as u32;
-        self.outline.triangles(&mut self.vertices, shape);
-        let end = self.vertices.len() as u32;
-        if end == first {
+        let loose = &mut self.turns.loose;
+        let first = loose.len() as u32;
+        self.outline.triangles(loose, shape);
+        let count = loose.len() as u32 - first;
+        if count == 0 {
             return;
         }
         self.shapes.push(paint);
-        if self.outline.is_convex() {
-            self.run(Fill::Convex, first, end - first);
-            return;
+        let is_convex = self.outline.is_convex();
+        if !is_convex {
+            let corner = |x: f32, y: f32| [x.to_bits(), y.to_bits(), shape];
+            let (x0, y0, x1, y1) = (x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0);
+            loose.extend_from_slice(&[corner(x0, y0), corner(x1, y0), corner(x1, y1), corner(x0, y0), corner(x1, y1), corner(x0, y1)]);
         }
-        let corner = |x: f32, y: f32| [x.to_bits(), y.to_bits(), shape];
-        let (x0, y0, x1, y1) = (x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0);
-        self.vertices.extend_from_slice(&[corner(x0, y0), corner(x1, y0), corner(x1, y1), corner(x0, y0), corner(x1, y1), corner(x0, y1)]);
-        let (count, cover) = if even_odd { (Fill::CountEvenOdd, Fill::CoverEvenOdd) } else { (Fill::CountNonZero, Fill::CoverNonZero) };
-        self.run(count, first, end - first);
-        self.run(cover, end, 6);
-    }
-
-    fn run(&mut self, fill: Fill, first: u32, count: u32) {
-        self.runs.push(Run { fill, first, count });
+        self.turns.waiting.push(Waiting { first, count, is_convex, even_odd, bounds: [x0, y0, x1, y1], turn: 0 });
     }
 
     /// Fills `outline` with white on a surface of its own, for a mask.
     fn white(&mut self, on: usize) {
-        let from = self.runs.len();
         self.outlined(false, self.solid([1.0; 4], 1.0));
-        self.flush(on, from);
+        self.flush(on);
     }
 
-    /// One pass for the runs since `from`.
-    fn flush(&mut self, on: usize, from: usize) {
-        if self.runs.len() > from {
-            // Convex shapes next to each other are one call. Their order is still the painter's.
-            let mut kept = from;
-            for i in from + 1..self.runs.len() {
-                let Run { fill, first, count } = self.runs[i];
-                if fill == Fill::Convex && self.runs[kept].fill == Fill::Convex && self.runs[kept].first + self.runs[kept].count == first {
-                    self.runs[kept].count += count;
-                } else {
-                    kept += 1;
-                    self.runs[kept] = Run { fill, first, count };
-                }
+    /// One pass for the shapes that wait.
+    fn flush(&mut self, on: usize) {
+        if self.turns.waiting.is_empty() {
+            return;
+        }
+        let from = self.runs.len();
+        if self.turns.waiting.iter().filter(|it| !it.is_convex).count() > FEW {
+            self.in_turns();
+        } else {
+            self.in_order();
+        }
+        self.turns.waiting.clear();
+        self.turns.loose.clear();
+        let clear = self.clears(on);
+        self.steps.push(Step::Fill { on, clear, runs: (from, self.runs.len()) });
+    }
+
+    /// Adds the runs of the shapes that wait as they are. Convex shapes next to each other are one.
+    fn in_order(&mut self) {
+        let base = self.vertices.len() as u32;
+        if base == 0 {
+            std::mem::swap(&mut self.vertices, &mut self.turns.loose);
+        } else {
+            append(&mut self.vertices, &self.turns.loose);
+        }
+        let mut follows = false;
+        for it in &self.turns.waiting {
+            let (first, count) = (base + it.first, it.count);
+            if !it.is_convex {
+                let (fill, cover) = if it.even_odd { (Fill::CountEvenOdd, Fill::CoverEvenOdd) } else { (Fill::CountNonZero, Fill::CoverNonZero) };
+                self.runs.push(Run { fill, first, count });
+                self.runs.push(Run { fill: cover, first: first + count, count: 6 });
+            } else if let Some(last) = self.runs.last_mut().filter(|_| follows) {
+                last.count += count;
+            } else {
+                self.runs.push(Run { fill: Fill::Convex, first, count });
             }
-            self.runs.truncate(kept + 1);
-            let clear = self.clears(on);
-            self.steps.push(Step::Fill { on, clear, runs: (from, self.runs.len()) });
+            follows = it.is_convex;
+        }
+    }
+
+    /// Adds the runs of the shapes that wait, one turn after the other.
+    fn in_turns(&mut self) {
+        let last = self.turns.assign(self.size);
+        // How many shapes have an earlier turn, which is where a turn's shapes start in `order`.
+        let mut starts = vec![0usize; last as usize + 2];
+        for it in &self.turns.waiting {
+            starts[it.turn as usize + 1] += 1;
+        }
+        for i in 1..starts.len() {
+            starts[i] += starts[i - 1];
+        }
+        let mut next = starts.clone();
+        let mut order = vec![0u32; self.turns.waiting.len()];
+        for (i, it) in self.turns.waiting.iter().enumerate() {
+            order[next[it.turn as usize]] = i as u32;
+            next[it.turn as usize] += 1;
+        }
+        for turn in 1..=last as usize {
+            let all = &order[starts[turn]..starts[turn + 1]];
+            if turn & 1 == 1 {
+                self.gather(Fill::Convex, all, |it| Some((it.first, it.count)));
+                continue;
+            }
+            for (even_odd, count, cover) in [(false, Fill::CountNonZero, Fill::CoverNonZero), (true, Fill::CountEvenOdd, Fill::CoverEvenOdd)] {
+                self.gather(count, all, |it| if it.even_odd == even_odd { Some((it.first, it.count)) } else { None });
+                self.gather(cover, all, |it| if it.even_odd == even_odd { Some((it.first + it.count, 6)) } else { None });
+            }
+        }
+    }
+
+    /// One call for a part of each of these shapes.
+    fn gather(&mut self, fill: Fill, all: &[u32], part: impl Fn(&Waiting) -> Option<(u32, u32)>) {
+        let start = self.vertices.len();
+        for &i in all {
+            if let Some((first, count)) = part(&self.turns.waiting[i as usize]) {
+                append(&mut self.vertices, &self.turns.loose[first as usize..(first + count) as usize]);
+            }
+        }
+        let count = self.vertices.len() - start;
+        if count > 0 {
+            self.runs.push(Run { fill, first: start as u32, count: count as u32 });
         }
     }
 

@@ -4,8 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "npm run rattle && vite",
-    "build": "npm run rattle && tsc --noEmit && vite build",
+    "dev": "npm run rattle && npm run stress && vite",
+    "build": "npm run rattle && npm run stress && tsc --noEmit && vite build",
     "generate": "node --experimental-strip-types --no-warnings scripts/generate.ts",
     "rattle": "npm --prefix ../ygg-rattle-wasm run -s build -- $PWD/app/src/main.rt $PWD/public/player.wasm --with bytes=$PWD/bytes/src/lib.rt --with tiny_skia_path=$PWD/stroke/src/lib.rt",
     "bench": "node scripts/bench.mjs",
