@@ -3,8 +3,11 @@
 //!
 //! Fills are stencil, then cover: a polygon goes into the stencil as triangle fans, and then a box
 //! draws the paint wherever the stencil is set. A convex polygon can't overlap itself, so it is
-//! drawn straight away, and a run of those is one call. Layers, clips, masks, mattes and blend
-//! modes draw to surfaces of their own, which are then put on each other.
+//! drawn straight away, and a run of those is one call. Layers with masks, mattes and blend modes
+//! draw to surfaces of their own, which are then put on each other.
+//!
+//! A clip or a plain mask needs no surface. It marks its pixels with one of the stencil's high bits,
+//! and what is inside it is drawn only there, with fewer of the low bits to count with.
 
 use crate::affine::Affine;
 use crate::outline::Outline;
@@ -22,6 +25,9 @@ const SHARP: f32 = 0.05;
 /// The most room that a mask's blur gets on each side.
 const MOST_PAD: f32 = 1024.0;
 
+/// The most clips inside each other that the stencil has bits for.
+pub const DEEPEST: usize = 3;
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Fill {
     /// Into the stencil, for either rule, and then the paint.
@@ -30,7 +36,19 @@ pub enum Fill {
     CountEvenOdd,
     CoverEvenOdd,
     Convex,
+    /// A clip's outline, and then its bit: set inside the outline, or taken away there.
+    ClipCount,
+    ClipSet,
+    ClipCut,
+    /// The outline where the bit is set, and then the bit only stays there.
+    MeetCount,
+    ClipMeet,
+    /// Takes the innermost clip away.
+    ClipEnd,
+    /// Clears the pixels outside the only clip, and takes it away.
+    Erase,
 }
+pub const FILLS: usize = 12;
 
 /// How one surface goes on another.
 #[derive(Clone, Copy, PartialEq)]
@@ -49,6 +67,8 @@ pub enum Put {
 
 pub struct Run {
     pub fill: Fill,
+    /// How many clips are around it.
+    pub depth: usize,
     pub first: u32,
     pub count: u32,
 }
@@ -168,6 +188,16 @@ pub struct Plan {
     outline: Outline,
     /// Empty, except between two passes.
     turns: Turns,
+    /// The runs from here on wait for their pass.
+    laid: usize,
+    /// What the clips that are open each leave, as boxes.
+    clips: Vec<[f32; 4]>,
+}
+
+/// What marks the pixels of a clip.
+enum Marks<'a> {
+    Outline(&'a [Contour], &'a Affine),
+    Masks(&'a [Mask]),
 }
 
 impl Plan {
@@ -175,7 +205,7 @@ impl Plan {
         Plan {
             steps: Vec::new(), runs: Vec::new(), vertices: Vec::new(), shapes: Vec::new(), params: Vec::new(), corners: Vec::new(),
             surfaces: Vec::new(), ramps: Vec::new(), ramps_sent: 0, ramp_of: HashMap::new(), size: (0, 0), outline: Outline::new(),
-            turns: Turns { waiting: Vec::new(), tiles: Vec::new(), loose: Vec::new() },
+            turns: Turns { waiting: Vec::new(), tiles: Vec::new(), loose: Vec::new() }, laid: 0, clips: Vec::new(),
         }
     }
 
@@ -185,6 +215,7 @@ impl Plan {
         self.outline.start_frame();
         self.steps.clear();
         self.runs.clear();
+        self.laid = 0;
         self.vertices.clear();
         self.shapes.clear();
         self.params.clear();
@@ -249,12 +280,50 @@ impl Plan {
     // ─── Nodes ───────────────────────────────────────────────────────────
 
     fn nodes(&mut self, on: usize, nodes: &[Node], pictures: &[PictureSize]) {
+        self.lay_nodes(on, nodes, pictures);
+        self.flush(on);
+    }
+
+    /// The same, but some of it may still wait for a pass.
+    fn lay_nodes(&mut self, on: usize, nodes: &[Node], pictures: &[PictureSize]) {
         for node in nodes {
             if let Node::Draw(d) = node {
                 if d.blend == Blend::Normal && !matches!(d.shape, Shape::Image { .. }) {
                     self.shape(d);
                     continue;
                 }
+            }
+            match node {
+                Node::Slot(_) => continue,
+                Node::Clip(c) => {
+                    // It may keep all, as the one around a whole composition does.
+                    if self.keeps_all(c) && c.body.iter().all(is_plain) {
+                        self.lay_nodes(on, &c.body, pictures);
+                        continue;
+                    }
+                    if fits(&c.body, self.clips.len() + 1) {
+                        if self.enter(Marks::Outline(&c.contours, &c.transform)) {
+                            self.lay_nodes(on, &c.body, pictures);
+                            self.leave();
+                        }
+                        continue;
+                    }
+                }
+                Node::Isolated(it) if is_whole(it) => {
+                    if it.masks.is_empty() {
+                        if it.body.iter().all(is_plain) {
+                            self.lay_nodes(on, &it.body, pictures);
+                            continue;
+                        }
+                    } else if marks(&it.masks) && fits(&it.body, self.clips.len() + 1) {
+                        if self.enter(Marks::Masks(&it.masks)) {
+                            self.lay_nodes(on, &it.body, pictures);
+                            self.leave();
+                        }
+                        continue;
+                    }
+                }
+                _ => {}
             }
             self.flush(on);
             match node {
@@ -276,13 +345,9 @@ impl Plan {
                 }
                 Node::Clip(c) => {
                     let own = self.take();
-                    self.nodes(own, &c.body, pictures);
-                    let mask = self.take();
-                    self.outline.clear();
-                    self.outline.fill(&c.contours, &c.transform);
-                    self.white(mask);
-                    self.put(Put::Inside, own, mask, [1.0, 0.0, 0.0, 0.0, 0.0]);
-                    self.give_back(mask);
+                    self.lay_nodes(own, &c.body, pictures);
+                    self.keep_inside(own, Marks::Outline(&c.contours, &c.transform));
+                    self.flush(own);
                     self.composite(on, own, 1.0, Blend::Normal, 0.0);
                     self.give_back(own);
                 }
@@ -308,7 +373,120 @@ impl Plan {
                 Node::Slot(_) => {}
             }
         }
-        self.flush(on);
+    }
+
+    // ─── Clips in the stencil ────────────────────────────────────────────
+
+    /// Whether a clip's outline is a box around all of the surface.
+    fn keeps_all(&self, c: &Clip) -> bool {
+        let [one] = &c.contours[..] else { return false };
+        let m = &c.transform;
+        if one.v.len() != 4 || !(m.b == 0.0 && m.c == 0.0) || one.o != one.v || one.i != one.v {
+            return false;
+        }
+        let v = &one.v;
+        let is_box = v[0][0] == v[1][0] && v[1][1] == v[2][1] && v[2][0] == v[3][0] && v[3][1] == v[0][1]
+            || v[0][1] == v[1][1] && v[1][0] == v[2][0] && v[2][1] == v[3][1] && v[3][0] == v[0][0];
+        let ([x0, y0], [x1, y1]) = (m.apply(v[0][0], v[0][1]), m.apply(v[2][0], v[2][1]));
+        // Rounding may leave an edge a little inside.
+        const NEAR: f64 = 1e-3;
+        is_box && x0.min(x1) <= NEAR && y0.min(y1) <= NEAR && x0.max(x1) >= self.size.0 as f64 - NEAR && y0.max(y1) >= self.size.1 as f64 - NEAR
+    }
+
+    fn all(&self) -> [f32; 4] {
+        [0.0, 0.0, self.size.0 as f32, self.size.1 as f32]
+    }
+
+    /// Opens a clip. If nothing can show in it, it stays closed, and this returns false.
+    fn enter(&mut self, marks: Marks<'_>) -> bool {
+        self.lay();
+        let around = self.clips.last().copied().unwrap_or(self.all());
+        let left = match marks {
+            Marks::Outline(contours, transform) => {
+                self.outline.clear();
+                self.outline.fill(contours, transform);
+                let Some([x0, y0, x1, y1]) = self.outline.bounds() else { return false };
+                let left = [x0.max(around[0]), y0.max(around[1]), x1.min(around[2]), y1.min(around[3])];
+                if left[0] >= left[2] || left[1] >= left[3] {
+                    return false;
+                }
+                self.mark(Fill::ClipCount, Fill::ClipSet);
+                left
+            }
+            Marks::Masks(masks) => {
+                if matches!(masks[0].mode, MaskMode::Subtract | MaskMode::Intersect) {
+                    self.outline.clear();
+                    self.outline.rect(self.size.0 as f64, self.size.1 as f64, &Affine::IDENTITY);
+                    self.mark(Fill::ClipCount, Fill::ClipSet);
+                }
+                for mask in masks {
+                    self.outline.clear();
+                    if let Some(c) = &mask.contour {
+                        self.outline.fill(std::slice::from_ref(c), &mask.transform);
+                        if mask.expansion > 0.0 {
+                            self.outline.stroke(std::slice::from_ref(c), &edge_style(mask), &mask.transform);
+                        }
+                    }
+                    match mask.mode {
+                        MaskMode::Subtract => self.mark(Fill::ClipCount, Fill::ClipCut),
+                        MaskMode::Intersect => self.mark(Fill::MeetCount, Fill::ClipMeet),
+                        _ => self.mark(Fill::ClipCount, Fill::ClipSet),
+                    }
+                }
+                around
+            }
+        };
+        self.clips.push(left);
+        true
+    }
+
+    /// Adds `outline` to the clip that is being opened.
+    fn mark(&mut self, count: Fill, then: Fill) {
+        let bounds = if then == Fill::ClipMeet { Some(self.all()) } else { self.outline.bounds() };
+        let Some(bounds) = bounds else { return };
+        let shape = self.shapes.len() as u32;
+        self.shapes.push(self.solid([1.0; 4], 1.0));
+        let first = self.vertices.len() as u32;
+        // An outline with a point that is nowhere covers nothing.
+        if self.outline.bounds().is_some() {
+            self.outline.triangles(&mut self.vertices, shape);
+        }
+        let end = self.vertices.len() as u32;
+        let depth = self.clips.len();
+        if end > first {
+            self.runs.push(Run { fill: count, depth, first, count: end - first });
+        }
+        self.cover(then, bounds, shape);
+    }
+
+    /// Draws a box, with a pixel more on each side.
+    fn cover(&mut self, fill: Fill, bounds: [f32; 4], shape: u32) {
+        let first = self.vertices.len() as u32;
+        self.vertices.extend_from_slice(&box_of(bounds, shape));
+        self.runs.push(Run { fill, depth: self.clips.len(), first, count: 6 });
+    }
+
+    /// Closes the innermost clip.
+    fn leave(&mut self) {
+        self.lay();
+        self.clips.pop();
+        let shape = self.shapes.len() as u32;
+        self.shapes.push(self.solid([1.0; 4], 1.0));
+        self.cover(Fill::ClipEnd, self.all(), shape);
+    }
+
+    /// Clears what is on a surface outside a clip.
+    fn keep_inside(&mut self, on: usize, marks: Marks<'_>) {
+        self.lay();
+        if self.runs.len() == self.laid && self.surfaces[on].fresh {
+            return;
+        }
+        // With nothing marked, this clears it all.
+        self.enter(marks);
+        self.clips.clear();
+        let shape = self.shapes.len() as u32;
+        self.shapes.push(self.solid([1.0; 4], 1.0));
+        self.cover(Fill::Erase, self.all(), shape);
     }
 
     fn isolated(&mut self, on: usize, it: &Isolated, pictures: &[PictureSize]) {
@@ -339,8 +517,12 @@ impl Plan {
     /// A layer by itself: what is in it, then its masks, filters and matte.
     fn alone(&mut self, it: &Isolated, pictures: &[PictureSize]) -> usize {
         let mut own = self.take();
-        self.nodes(own, &it.body, pictures);
-        if !it.masks.is_empty() {
+        self.lay_nodes(own, &it.body, pictures);
+        if !it.masks.is_empty() && marks(&it.masks) {
+            self.keep_inside(own, Marks::Masks(&it.masks));
+        }
+        self.flush(own);
+        if !it.masks.is_empty() && !marks(&it.masks) {
             let all = self.take();
             if matches!(it.masks[0].mode, MaskMode::Subtract | MaskMode::Intersect) {
                 self.outline.clear();
@@ -393,7 +575,7 @@ impl Plan {
             let outline = std::slice::from_ref(c);
             let transform = Affine { e: m.e + pad as f64, f: m.f + pad as f64, ..*m };
             // To grow or shrink it, its outline is added or taken away as a stroke of twice the width.
-            let style = StrokeStyle { width: mask.expansion.abs() * 2.0, cap: Cap::Butt, join: Join::Round, miter_limit: None, dash: None };
+            let style = edge_style(mask);
             self.outline.clear();
             self.outline.fill(outline, &transform);
             if mask.expansion > 0.0 {
@@ -470,7 +652,8 @@ impl Plan {
     fn outlined(&mut self, even_odd: bool, paint: [f32; 20]) {
         let Some([x0, y0, x1, y1]) = self.outline.bounds() else { return };
         // Nothing of it would show.
-        if x1 < 0.0 || y1 < 0.0 || x0 > self.size.0 as f32 || y0 > self.size.1 as f32 {
+        let around = self.clips.last().copied().unwrap_or(self.all());
+        if x1 < around[0] || y1 < around[1] || x0 > around[2] || y0 > around[3] {
             return;
         }
         let shape = self.shapes.len() as u32;
@@ -484,9 +667,7 @@ impl Plan {
         self.shapes.push(paint);
         let is_convex = self.outline.is_convex();
         if !is_convex {
-            let corner = |x: f32, y: f32| [x.to_bits(), y.to_bits(), shape];
-            let (x0, y0, x1, y1) = (x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0);
-            loose.extend_from_slice(&[corner(x0, y0), corner(x1, y0), corner(x1, y1), corner(x0, y0), corner(x1, y1), corner(x0, y1)]);
+            loose.extend_from_slice(&box_of([x0, y0, x1, y1], shape));
         }
         self.turns.waiting.push(Waiting { first, count, is_convex, even_odd, bounds: [x0, y0, x1, y1], turn: 0 });
     }
@@ -497,12 +678,22 @@ impl Plan {
         self.flush(on);
     }
 
-    /// One pass for the shapes that wait.
+    /// One pass for the runs that wait, and the shapes that do.
     fn flush(&mut self, on: usize) {
+        self.lay();
+        if self.runs.len() == self.laid {
+            return;
+        }
+        let clear = self.clears(on);
+        self.steps.push(Step::Fill { on, clear, runs: (self.laid, self.runs.len()) });
+        self.laid = self.runs.len();
+    }
+
+    /// Makes runs of the shapes that wait.
+    fn lay(&mut self) {
         if self.turns.waiting.is_empty() {
             return;
         }
-        let from = self.runs.len();
         if self.turns.waiting.iter().filter(|it| !it.is_convex).count() > FEW {
             self.in_turns();
         } else {
@@ -510,13 +701,11 @@ impl Plan {
         }
         self.turns.waiting.clear();
         self.turns.loose.clear();
-        let clear = self.clears(on);
-        self.steps.push(Step::Fill { on, clear, runs: (from, self.runs.len()) });
     }
 
     /// Adds the runs of the shapes that wait as they are. Convex shapes next to each other are one.
     fn in_order(&mut self) {
-        let base = self.vertices.len() as u32;
+        let (base, depth) = (self.vertices.len() as u32, self.clips.len());
         if base == 0 {
             std::mem::swap(&mut self.vertices, &mut self.turns.loose);
         } else {
@@ -527,12 +716,12 @@ impl Plan {
             let (first, count) = (base + it.first, it.count);
             if !it.is_convex {
                 let (fill, cover) = if it.even_odd { (Fill::CountEvenOdd, Fill::CoverEvenOdd) } else { (Fill::CountNonZero, Fill::CoverNonZero) };
-                self.runs.push(Run { fill, first, count });
-                self.runs.push(Run { fill: cover, first: first + count, count: 6 });
+                self.runs.push(Run { fill, depth, first, count });
+                self.runs.push(Run { fill: cover, depth, first: first + count, count: 6 });
             } else if let Some(last) = self.runs.last_mut().filter(|_| follows) {
                 last.count += count;
             } else {
-                self.runs.push(Run { fill: Fill::Convex, first, count });
+                self.runs.push(Run { fill: Fill::Convex, depth, first, count });
             }
             follows = it.is_convex;
         }
@@ -578,7 +767,7 @@ impl Plan {
         }
         let count = self.vertices.len() - start;
         if count > 0 {
-            self.runs.push(Run { fill, first: start as u32, count: count as u32 });
+            self.runs.push(Run { fill, depth: self.clips.len(), first: start as u32, count: count as u32 });
         }
     }
 
@@ -709,6 +898,49 @@ impl Plan {
         let clear = self.clears(on);
         self.steps.push(Step::Picture { on, clear, picture: index, level: level.min(size.levels - 1), params: self.params.len() - 1, first });
     }
+}
+
+/// The two triangles of a box, with a pixel more on each side.
+fn box_of([x0, y0, x1, y1]: [f32; 4], shape: u32) -> [[u32; 3]; 6] {
+    let corner = |x: f32, y: f32| [x.to_bits(), y.to_bits(), shape];
+    let (x0, y0, x1, y1) = (x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0);
+    [corner(x0, y0), corner(x1, y0), corner(x1, y1), corner(x0, y0), corner(x1, y1), corner(x0, y1)]
+}
+
+/// The stroke that a mask's outline grows or shrinks by.
+fn edge_style(mask: &Mask) -> StrokeStyle {
+    StrokeStyle { width: mask.expansion.abs() * 2.0, cap: Cap::Butt, join: Join::Round, miter_limit: None, dash: None }
+}
+
+/// Whether masks only say which pixels to keep, so that a bit of the stencil can.
+fn marks(masks: &[Mask]) -> bool {
+    masks.iter().all(|it| !it.inverted && it.opacity >= 1.0 && it.feather == 0.0 && it.expansion >= 0.0 && it.mode != MaskMode::Difference)
+}
+
+/// Whether a layer goes on what is below it as it is, but for its masks.
+fn is_whole(it: &Isolated) -> bool {
+    it.opacity >= 1.0 && it.blend == Blend::Normal && it.filters.is_empty() && it.matte.is_none()
+}
+
+/// Whether it doesn't matter that a node is drawn on more than its own group.
+fn is_plain(node: &Node) -> bool {
+    match node {
+        Node::Draw(d) => d.blend == Blend::Normal,
+        Node::Isolated(it) => it.blend == Blend::Normal,
+        Node::Clip(c) => c.body.iter().all(is_plain),
+        Node::Slot(_) | Node::Plane(_) => true,
+    }
+}
+
+/// Whether all of this can be drawn in one pass, with this many clips around it.
+fn fits(nodes: &[Node], depth: usize) -> bool {
+    depth <= DEEPEST && nodes.iter().all(|node| match node {
+        Node::Draw(d) => d.blend == Blend::Normal && !matches!(d.shape, Shape::Image { .. }),
+        Node::Clip(c) => fits(&c.body, depth + 1),
+        Node::Isolated(it) => is_whole(it) && if it.masks.is_empty() { fits(&it.body, depth) } else { marks(&it.masks) && fits(&it.body, depth + 1) },
+        Node::Slot(_) => true,
+        Node::Plane(_) => false,
+    })
 }
 
 /// The color at a place from 0 to 1.

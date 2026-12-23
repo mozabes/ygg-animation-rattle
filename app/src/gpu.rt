@@ -1,11 +1,11 @@
 //! Runs a plan on the GPU.
 
-use crate::plan::{BLOCK, Fill, PictureSize, Plan, Put, RAMP_ROWS, Step};
+use crate::plan::{BLOCK, DEEPEST, FILLS, Fill, PictureSize, Plan, Put, RAMP_ROWS, Step};
 use crate::scene::Scene;
 use std::collections::HashMap;
 use ygg_web::gpu::{
-    Attribute, BindGroup, Binding, Buffer, Commands, Factor, Format, Item, Layout, Options, Pass, Pipeline, Sampler, Shader, Stencil,
-    Target, Texture, Usage,
+    Attribute, BindGroup, Binding, Buffer, Change, Commands, Factor, Format, Item, Layout, Options, Pass, Pipeline, Rule, Sampler,
+    Shader, Stencil, Target, Test, Texture, Usage,
 };
 
 /// The most that WebGPU has everywhere.
@@ -50,11 +50,8 @@ struct Canvas {
 }
 
 struct Pipelines {
-    count_non_zero: Pipeline,
-    cover_non_zero: Pipeline,
-    count_even_odd: Pipeline,
-    cover_even_odd: Pipeline,
-    convex: Pipeline,
+    /// For each kind and depth, once it is used.
+    fills: Vec<Option<Pipeline>>,
     over: Pipeline,
     inside: Pipeline,
     outside: Pipeline,
@@ -78,6 +75,7 @@ struct Reads {
 pub struct Renderer {
     plan: Plan,
     pipelines: Pipelines,
+    fill_shader: Shader,
     fill_layout: Layout,
     put_layout: Layout,
     blur_layout: Layout,
@@ -105,23 +103,14 @@ impl Renderer {
         let put_layout = Layout::new(&[uniform, Binding::Sampler, Binding::Texture, Binding::Texture]);
         let blur_layout = Layout::new(&[uniform, Binding::TextureLoad]);
 
-        let place = Attribute { slot: 0, count: 2, integers: false, offset: 0, stride: 12, per_instance: false };
-        let shape = Attribute { count: 1, integers: true, offset: 8, ..place };
+        let corner = Attribute { slot: 0, count: 2, integers: false, offset: 0, stride: 16, per_instance: false };
         let fill_shader = Shader::new(include_str!("fill.wgsl"));
         let over = Some((Factor::One, Factor::OneMinusSourceAlpha));
-        let plain = Options { fragment: "fragment", format: Format::Rgba8, samples: SAMPLES, blend: over, writes_color: true, stencil: None };
-        let fill = |stencil, writes_color| {
-            Pipeline::with(&fill_shader, &fill_layout, &[place, shape], Options { stencil: Some(stencil), writes_color, blend: if writes_color { over } else { None }, ..plain })
-        };
+        let plain = Options { fragment: "fragment", format: Format::Rgba8, samples: SAMPLES, blend: over, writes_color: true, stencil: Some(Stencil::Keep) };
         let blit_shader = Shader::new(include_str!("blit.wgsl"));
         let blit = |blend| Pipeline::with(&blit_shader, &put_layout, &[], Options { blend: Some(blend), ..plain });
-        let corner = Attribute { stride: 16, ..place };
         let pipelines = Pipelines {
-            count_non_zero: fill(Stencil::Count, false),
-            cover_non_zero: fill(Stencil::Take(0xff), true),
-            count_even_odd: fill(Stencil::Invert, false),
-            cover_even_odd: fill(Stencil::Take(1), true),
-            convex: fill(Stencil::Keep, true),
+            fills: (0..FILLS * (DEEPEST + 1)).map(|_| None).collect(),
             over: blit((Factor::One, Factor::OneMinusSourceAlpha)),
             inside: blit((Factor::Zero, Factor::SourceAlpha)),
             outside: blit((Factor::Zero, Factor::OneMinusSourceAlpha)),
@@ -130,10 +119,10 @@ impl Renderer {
             warp: Pipeline::with(&Shader::new(include_str!("warp.wgsl")), &put_layout, &[], plain),
             blur: Pipeline::with(&Shader::new(include_str!("blur.wgsl")), &blur_layout, &[], Options { blend: None, ..plain }),
             picture: Pipeline::with(&Shader::new(include_str!("image.wgsl")), &put_layout, &[corner, Attribute { offset: 8, ..corner }], plain),
-            show: Pipeline::with(&blit_shader, &put_layout, &[], Options { format: Format::Canvas, samples: 1, blend: None, ..plain }),
+            show: Pipeline::with(&blit_shader, &put_layout, &[], Options { format: Format::Canvas, samples: 1, blend: None, stencil: None, ..plain }),
         };
         Renderer {
-            plan: Plan::new(), pipelines, fill_layout, put_layout, blur_layout,
+            plan: Plan::new(), pipelines, fill_shader, fill_layout, put_layout, blur_layout,
             smooth: Sampler::new(true), exact: Sampler::new(false),
             ramp: Texture::new(256, RAMP_ROWS as u32, Format::Rgba8, 1),
             vertices: Room::new(Usage::Vertex), corners: Room::new(Usage::Vertex), shapes: Room::new(Usage::Storage), params: Room::new(Usage::Uniform),
@@ -158,11 +147,14 @@ impl Renderer {
         self.upload();
         self.make_surfaces();
         self.make_groups(root);
+        self.make_fills();
 
         let mut commands = Commands::begin();
+        let mut open = None;
         for step in &self.plan.steps {
-            self.step(&mut commands, step);
+            self.step(&mut commands, &mut open, step);
         }
+        drop(open);
         let mut pass = commands.pass(Target { color: None, resolve: None, clear: Some(EMPTY), stencil: None });
         pass.pipeline(&self.pipelines.show);
         pass.bind_at(&self.groups[&Reads { from: root, backdrop: None, is_blur: false, smooth: false }], (self.plan.params.len() as u32 - 1) * STRIDE);
@@ -243,42 +235,67 @@ impl Renderer {
         self.groups.insert(reads, group);
     }
 
-    // ─── Steps ───────────────────────────────────────────────────────────
-
-    fn open(&self, commands: &mut Commands, on: usize, clear: bool, stencil: bool) -> Pass {
-        let canvas = &self.canvases[on];
-        let size = self.plan.surfaces[on].size;
-        let stencil = if stencil { self.stencils.iter().find(|it| (it.width, it.height) == size) } else { None };
-        commands.pass(Target { color: canvas.samples.as_ref(), resolve: Some(&canvas.pixels), clear: if clear { Some(EMPTY) } else { None }, stencil })
+    fn make_fills(&mut self) {
+        for run in &self.plan.runs {
+            let place = &mut self.pipelines.fills[run.fill as usize * (DEEPEST + 1) + run.depth];
+            if place.is_none() {
+                *place = Some(fill_pipeline(&self.fill_shader, &self.fill_layout, run.fill, run.depth));
+            }
+        }
     }
 
-    fn step(&self, commands: &mut Commands, step: &Step) {
+    // ─── Steps ───────────────────────────────────────────────────────────
+
+    /// Makes `open` a pass on this surface. The one that is open goes on if it is.
+    fn open(&self, commands: &mut Commands, open: &mut Option<(usize, Pass)>, on: usize, clear: bool) {
+        if !clear && open.as_ref().is_some_and(|it| it.0 == on) {
+            return;
+        }
+        // One has to end before the next begins.
+        *open = None;
+        let canvas = &self.canvases[on];
+        let size = self.plan.surfaces[on].size;
+        let stencil = self.stencils.iter().find(|it| (it.width, it.height) == size);
+        let pass = commands.pass(Target { color: canvas.samples.as_ref(), resolve: Some(&canvas.pixels), clear: if clear { Some(EMPTY) } else { None }, stencil });
+        *open = Some((on, pass));
+    }
+
+    fn step(&self, commands: &mut Commands, open: &mut Option<(usize, Pass)>, step: &Step) {
         match *step {
-            Step::Clear { on } => drop(self.open(commands, on, true, false)),
-            Step::Copy { from, to } => commands.copy(&self.canvases[from].pixels, &self.canvases[to].pixels),
-            Step::Fill { on, clear, runs: (from, to) } => {
-                let mut pass = self.open(commands, on, clear, true);
+            Step::Clear { on } => return self.open(commands, open, on, true),
+            Step::Copy { from, to } => {
+                *open = None;
+                return commands.copy(&self.canvases[from].pixels, &self.canvases[to].pixels);
+            }
+            Step::Fill { on, clear, .. } | Step::Put { on, clear, .. } | Step::Picture { on, clear, .. } => self.open(commands, open, on, clear),
+        }
+        let Some((_, pass)) = open else { return };
+        match *step {
+            Step::Clear { .. } | Step::Copy { .. } => {}
+            Step::Fill { runs: (from, to), .. } => {
                 pass.vertices(0, &self.vertices.buffer);
                 if let Some(group) = &self.fill_group {
                     pass.bind(group);
                 }
+                // A pass that goes on may have another.
+                let mut compared = u32::MAX;
                 let mut last = None;
                 for run in &self.plan.runs[from..to] {
-                    if last != Some(run.fill) {
-                        pass.pipeline(match run.fill {
-                            Fill::CountNonZero => &self.pipelines.count_non_zero,
-                            Fill::CoverNonZero => &self.pipelines.cover_non_zero,
-                            Fill::CountEvenOdd => &self.pipelines.count_even_odd,
-                            Fill::CoverEvenOdd => &self.pipelines.cover_even_odd,
-                            Fill::Convex => &self.pipelines.convex,
-                        });
-                        last = Some(run.fill);
+                    if last != Some((run.fill, run.depth)) {
+                        if let Some(pipeline) = &self.pipelines.fills[run.fill as usize * (DEEPEST + 1) + run.depth] {
+                            pass.pipeline(pipeline);
+                        }
+                        last = Some((run.fill, run.depth));
+                    }
+                    let own = reference(run.fill, run.depth);
+                    if own != compared {
+                        pass.reference(own);
+                        compared = own;
                     }
                     pass.draw_from(run.first, run.count);
                 }
             }
-            Step::Put { put, on, clear, from, backdrop, params } => {
-                let mut pass = self.open(commands, on, clear, false);
+            Step::Put { put, from, backdrop, params, .. } => {
                 pass.pipeline(match put {
                     Put::Over => &self.pipelines.over,
                     Put::Inside => &self.pipelines.inside,
@@ -291,12 +308,11 @@ impl Renderer {
                 pass.bind_at(&self.groups[&reads(put, from, backdrop)], params as u32 * STRIDE);
                 pass.draw(if put == Put::Warp { 6 } else { 3 }, 1);
             }
-            Step::Picture { on, clear, picture, level, params, first } => {
+            Step::Picture { picture, level, params, first, .. } => {
                 let texture = &self.pictures[picture][level];
                 let group = BindGroup::of(&self.put_layout, &[
                     Item::Part(&self.params.buffer, SEEN), Item::Sampler(&self.smooth), Item::Texture(texture), Item::Texture(texture),
                 ]);
-                let mut pass = self.open(commands, on, clear, false);
                 pass.pipeline(&self.pipelines.picture);
                 pass.vertices(0, &self.corners.buffer);
                 pass.bind_at(&group, params as u32 * STRIDE);
@@ -304,6 +320,56 @@ impl Renderer {
             }
         }
     }
+}
+
+/// The bit of the innermost of this many clips, and the bits below it, which count.
+fn bit(depth: usize) -> u32 {
+    if depth == 0 { 0 } else { 0x100 >> depth }
+}
+fn low(depth: usize) -> u32 {
+    0xff >> depth
+}
+
+/// Whether it is about the clip that is being opened.
+fn is_about_next(fill: Fill) -> bool {
+    matches!(fill, Fill::ClipSet | Fill::ClipCut | Fill::MeetCount | Fill::ClipMeet | Fill::Erase)
+}
+
+/// What the stencil is compared with, or becomes.
+fn reference(fill: Fill, depth: usize) -> u32 {
+    bit(if is_about_next(fill) { depth + 1 } else { depth })
+}
+
+fn fill_pipeline(shader: &Shader, layout: &Layout, fill: Fill, depth: usize) -> Pipeline {
+    let (inside, counted) = (bit(depth), low(depth));
+    let (next, below) = (bit(depth + 1), low(depth + 1));
+    let count = |reads, writes| Rule { test: Test::Equal, reads, writes, front: Change::More, back: Change::Less, fails: Change::Keep };
+    let same = |test, reads, writes, passes, fails| Rule { test, reads, writes, front: passes, back: passes, fails };
+    let rule = match fill {
+        Fill::CountNonZero => count(inside, counted),
+        Fill::CoverNonZero => same(Test::NotEqual, counted, counted, Change::Zero, Change::Keep),
+        Fill::CountEvenOdd => same(Test::Equal, inside, counted, Change::Invert, Change::Keep),
+        Fill::CoverEvenOdd => same(Test::NotEqual, 1, counted, Change::Zero, Change::Keep),
+        Fill::Convex => same(Test::Equal, inside, 0, Change::Keep, Change::Keep),
+        Fill::ClipCount => count(inside, below),
+        // These look at the count, which is 0 in the reference. Outside the outline the test passes.
+        Fill::ClipSet => same(Test::Equal, below, counted, Change::Keep, Change::Reference),
+        Fill::ClipCut => same(Test::Equal, below, counted, Change::Keep, Change::Zero),
+        Fill::MeetCount => count(next, below),
+        Fill::ClipMeet => same(Test::Equal, below, counted, Change::Zero, Change::Reference),
+        Fill::ClipEnd => same(Test::Always, 0, counted, Change::Zero, Change::Zero),
+        Fill::Erase => same(Test::NotEqual, next, 0xff, Change::Zero, Change::Zero),
+    };
+    let blend = match fill {
+        Fill::CoverNonZero | Fill::CoverEvenOdd | Fill::Convex => Some((Factor::One, Factor::OneMinusSourceAlpha)),
+        Fill::Erase => Some((Factor::Zero, Factor::Zero)),
+        _ => None,
+    };
+    let place = Attribute { slot: 0, count: 2, integers: false, offset: 0, stride: 12, per_instance: false };
+    let shape = Attribute { count: 1, integers: true, offset: 8, ..place };
+    Pipeline::with(shader, layout, &[place, shape], Options {
+        fragment: "fragment", format: Format::Rgba8, samples: SAMPLES, blend, writes_color: blend.is_some(), stencil: Some(Stencil::Rule(rule)),
+    })
 }
 
 fn reads(put: Put, from: usize, backdrop: Option<usize>) -> Reads {
