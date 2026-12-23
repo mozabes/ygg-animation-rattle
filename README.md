@@ -101,7 +101,7 @@ It needs `../ygg-rattle-wasm`, with a built Rattle compiler where that repo expe
 ## How it is checked
 
 - **Reading:** all 64 samples read as the same animation as in Rust, character for character.
-- **Working out frames:** ten frames each of the 61 samples without text, against the Rust runtime.
+- **Working out frames:** ten frames each of all 64 samples, against the Rust runtime.
 - **Modifiers:** 300 random paths for each, against the TypeScript functions.
 - **Pictures:** 44 samples against ygg-animation's golden frames, and the real, showcase and motion
   files against the TypeScript player, with their expressions running.
@@ -161,26 +161,27 @@ What the proof leaves out:
 
 Milliseconds a frame until the GPU is done, and in brackets the player's own code. On this desktop in
 headless Chromium, with an AMD Radeon RX 5700 XT. Runs differ by a few ms. `npm run stress` makes the
-first eight, and the rest are ygg-animation's heavy scenes and real files.
+first eight, and the rest are ygg-animation's heavy scenes and real files. All measured together on 2026-12-23,
+with 8 frames and 3 passes.
 
 | Scene | Rattle | Rust (wasm) | TypeScript |
 |---|---|---|---|
-| bent | 32.5 (27.0) | 41.0 (31.9) | 112.5 (83.2) |
-| confetti | 25.6 (20.5) | 181.7 (99.6) | 158.3 (100.3) |
-| cutouts | 17.8 (15.1) | 26.4 (18.6) | 187.4 (169.8) |
-| jellies | 9.9 (6.8) | 12.3 (6.4) | 26.2 (6.6) |
-| mandala | 14.7 (11.4) | 27.7 (21.5) | 59.5 (21.8) |
-| nebula | 5.0 (1.3) | 10.4 (5.3) | 17.8 (1.5) |
-| portholes | 9.9 (1.9) | 113.9 (16.1) | 20.3 (8.2) |
-| ribbons | 16.8 (11.9) | 25.7 (17.1) | 17.7 (5.2) |
-| gradient-1000 | 7.8 (4.2) | 37.1 (21.6) | 62.2 (14.9) |
-| morph-1000 | 7.3 (4.0) | 17.4 (7.3) | 23.4 (6.3) |
-| overlap-0400 | 6.1 (2.4) | 9.5 (4.7) | 18.5 (2.7) |
-| swarm-8000 | 18.6 (14.3) | 51.6 (40.3) | 76.5 (35.3) |
-| monster | 8.5 (2.2) | 89.7 (13.8) | 11.3 (2.6) |
-| navidad | 5.1 (0.8) | 65.4 (7.3) | 31.9 (1.4) |
-| ripple | 3.9 (0.9) | 38.8 (7.0) | 8.3 (4.1) |
-| adrock | 3.9 (0.8) | 4.9 (1.1) | 10.5 (0.8) |
+| bent | 32.3 (26.8) | 27.8 (24.0) | 81.5 (52.3) |
+| confetti | 29.5 (24.0) | 27.8 (22.3) | 97.2 (62.7) |
+| cutouts | 17.4 (14.5) | 13.0 (10.0) | 44.8 (32.1) |
+| jellies | 9.7 (6.7) | 7.7 (4.9) | 29.8 (11.1) |
+| mandala | 15.4 (12.1) | 11.2 (8.3) | 55.0 (20.9) |
+| nebula | 5.9 (1.4) | 4.8 (1.0) | 13.2 (0.4) |
+| portholes | 12.1 (2.4) | 11.0 (2.0) | 19.3 (8.3) |
+| ribbons | 16.7 (11.6) | 12.5 (8.3) | 23.7 (8.6) |
+| gradient-1000 | 10.5 (7.4) | 7.7 (4.7) | 34.6 (6.3) |
+| morph-1000 | 9.1 (6.3) | 6.7 (4.0) | 25.3 (7.4) |
+| overlap-0400 | 6.4 (2.7) | 4.5 (1.6) | 13.5 (1.6) |
+| swarm-8000 | 17.5 (13.7) | 15.0 (11.9) | 63.1 (20.9) |
+| monster | 7.7 (2.3) | 6.3 (1.8) | 15.8 (3.4) |
+| navidad | 5.4 (0.7) | 5.6 (0.5) | 22.4 (1.0) |
+| ripple | 5.4 (2.1) | 3.4 (0.7) | 6.8 (3.0) |
+| adrock | 3.5 (0.7) | 3.0 (0.3) | 9.7 (0.5) |
 
 In small scenes much of the time is the wait for the GPU, which is about 3 ms here for any player.
 `player.wasm` is 2.9 MB, or 0.8 MB gzipped.

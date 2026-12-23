@@ -11,7 +11,7 @@ const HERE = join(import.meta.dirname, "..");
 const LIMIT = 0.3;
 /** How far off a channel may be on average, of 255. This finds soft edges that are too wide. */
 const AVERAGE = 0.7;
-/** The two that differ in edges, since WebGPU has 4 samples a pixel. The Rust runtime's limits. */
+/** The two that differ in edges, since WebGPU has 4 samples a pixel. */
 const KNOWN = { "alpha-matte": 0.5, gradients: 2.5 };
 const KNOWN_AVERAGE = { gradients: 1.5 };
 const names = readdirSync(join(HERE, "../ygg-animation/golden")).filter((it) => it.endsWith("-0.png")).map((it) => it.slice(0, -6)).sort();
