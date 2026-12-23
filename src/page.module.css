@@ -1,0 +1,72 @@
+.layout {
+  display: grid;
+  grid-template-columns: 22rem 1fr;
+  min-height: 100vh;
+  background: var(--ygg-body-background-color);
+}
+
+.panel {
+  padding: var(--ygg-spacing-2x-large);
+  border-inline-end: 1px solid var(--ygg-panel-border-color);
+  background: var(--ygg-panel-background-color);
+}
+
+.stage {
+  display: grid;
+  align-content: center;
+  padding: var(--ygg-spacing-2x-large);
+  min-width: 0;
+}
+
+.pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr));
+  gap: var(--ygg-spacing-2x-large);
+}
+
+.pair[hidden] {
+  display: none;
+}
+
+.figure {
+  display: grid;
+  gap: var(--ygg-spacing-large);
+  /* As wide as fits, without being taller than the window. */
+  width: min(100%, calc(75vh * var(--shape)));
+  min-width: 0;
+  margin: 0;
+  justify-self: center;
+}
+
+.figure figcaption {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+
+/* Many of the animations have no background of their own, and dark shapes. */
+.picture {
+  position: relative;
+  aspect-ratio: var(--shape);
+  background: #fff;
+  border: 1px solid var(--ygg-panel-border-color);
+}
+
+.picture canvas {
+  position: absolute;
+  inset: 0;
+}
+
+@media (max-width: 56rem) {
+  .layout {
+    grid-template-columns: 1fr;
+  }
+
+  .stage {
+    grid-row: 1;
+  }
+
+  .panel {
+    border-inline-end: 0;
+  }
+}
