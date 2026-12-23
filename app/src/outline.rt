@@ -1,7 +1,10 @@
 //! Turns shapes into polygons in device pixels, which is what the GPU gets. Strokes and dashes
 //! first become outlines, with tiny-skia's own code.
 
+use std::rc::Rc;
+
 use crate::affine::Affine;
+use crate::kept::Kept;
 use crate::scene::{Cap, Contour, Join, StrokeStyle};
 use tiny_skia_path as sk;
 
@@ -25,7 +28,43 @@ pub struct Outline {
     bounds: [f32; 4],
     /// 0, unless a point is nowhere.
     lost: f32,
+    /// Whether it is convex, if that is known.
+    convex: Option<bool>,
+    /// How much larger the outline will be drawn.
+    detail: f32,
     strokes: Strokes,
+    /// The outlines of the shapes that stay the same.
+    flats: Kept<Flat>,
+}
+
+/// An outline before anything moves it, as fine as this scale needs.
+struct Flat {
+    /// What it was made from, which keeps its address from being used again.
+    _of: Rc<Vec<Contour>>,
+    scale: f32,
+    corners: Vec<Corner>,
+    count: usize,
+    lost: f32,
+    is_convex: bool,
+}
+
+/// Points that are closer than this in pixels are one point to `is_convex`: where flattened curves
+/// meet there are slivers whose direction is only rounding.
+pub const NEAR: f32 = 0.01;
+
+/// The most that a matrix makes a length longer, rounded up so that few outlines are made again.
+fn detail_of(m: &Affine) -> f32 {
+    let (half, area) = ((m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d) / 2.0, m.a * m.d - m.b * m.c);
+    let most = (half + (half * half - area * area).max(0.0).sqrt()).sqrt() as f32;
+    // Just over a step is that step, since rounding makes a scale of 1 more than that at times.
+    let most = most * 0.999;
+    let mut detail = 1.0f32;
+    if !(most > 1e-3 && most < 1e5) {
+        return most.clamp(1e-3, 1e5);
+    }
+    while detail < most { detail *= 1.25; }
+    while detail >= most * 1.25 { detail /= 1.25; }
+    detail
 }
 
 /// The strokes of the last frame. Working one out takes long, and most only move from one frame to
@@ -37,17 +76,19 @@ struct Strokes {
 }
 
 struct Stroked {
-    contours: Vec<Contour>,
+    contours: Rc<Vec<Contour>>,
     style: StrokeStyle,
     scale: f32,
     outline: Option<sk::Path>,
+    /// Made when it is drawn a second time.
+    flat: Option<Flat>,
 }
 
 const NONE: [f32; 4] = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
 
 impl Outline {
     pub fn new() -> Outline {
-        Outline { corners: Vec::new(), start: 0, count: 0, bounds: NONE, lost: 0.0, strokes: Strokes { kept: Vec::new(), next: 0 } }
+        Outline { corners: Vec::new(), start: 0, count: 0, bounds: NONE, lost: 0.0, convex: None, detail: 1.0, strokes: Strokes { kept: Vec::new(), next: 0 }, flats: Kept::new() }
     }
 
     #[inline]
@@ -68,7 +109,7 @@ impl Outline {
             x * x + y * y
         };
         let most = bend(p0, p1, p2).max(bend(p1, p2, p3)).sqrt();
-        let n = ((0.75 * most / TOLERANCE).sqrt().ceil() as usize).clamp(1, 256);
+        let n = ((0.75 * most * self.detail / TOLERANCE).sqrt().ceil() as usize).clamp(1, 256);
         if n > 1 {
             // The curve as a + bt + ct² + dt³.
             let part = |i: usize| {
@@ -105,6 +146,7 @@ impl Outline {
         self.count = 0;
         self.bounds = NONE;
         self.lost = 0.0;
+        self.convex = None;
     }
 
     /// Ends a polygon. One of two points covers nothing.
@@ -155,25 +197,80 @@ impl Outline {
         self.end();
     }
 
+    /// The same as `fill`, but fast for contours that others have too, which are likely drawn again.
+    pub fn fill_kept(&mut self, contours: &Rc<Vec<Contour>>, m: &Affine) {
+        if Rc::strong_count(contours) == 1 {
+            return self.fill(contours, m);
+        }
+        let scale = detail_of(m);
+        let place = Rc::as_ptr(contours);
+        if !self.flats.get(place).is_some_and(|it| it.scale >= scale && it.scale < 4.0 * scale) {
+            let flat = Flat::new(contours, scale, |it| it.fill(contours, &Affine::IDENTITY));
+            self.flats.insert(place, flat);
+        }
+        // Taken out for a moment, since `flat` changes the rest.
+        let flats = std::mem::replace(&mut self.flats, Kept::new());
+        if let Some(it) = flats.get(place) {
+            self.flat(it, m);
+        }
+        self.flats = flats;
+    }
+
+    fn flat(&mut self, flat: &Flat, m: &Affine) {
+        self.convex = if self.corners.is_empty() { Some(flat.is_convex) } else { None };
+        let [a, b, c, d, e, f] = [m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32];
+        let [mut x0, mut y0, mut x1, mut y1] = self.bounds;
+        self.corners.reserve(flat.corners.len());
+        for it in &flat.corners {
+            if it[2] == HEAD {
+                self.corners.push(*it);
+                continue;
+            }
+            let (x, y) = (f32::from_bits(it[0]), f32::from_bits(it[1]));
+            let (x, y) = (a * x + c * y + e, b * x + d * y + f);
+            if x < x0 { x0 = x; }
+            if y < y0 { y0 = y; }
+            if x > x1 { x1 = x; }
+            if y > y1 { y1 = y; }
+            self.corners.push([x.to_bits(), y.to_bits(), it[2]]);
+        }
+        self.bounds = [x0, y0, x1, y1];
+        self.lost += flat.lost + (a + b + c + d + e + f) * 0.0;
+        self.count += flat.count;
+        self.start = self.corners.len();
+    }
+
     /// Adds a stroke's outline, to be filled non-zero.
-    pub fn stroke(&mut self, contours: &[Contour], style: &StrokeStyle, m: &Affine) {
-        let scale = ((m.a * m.d - m.b * m.c).abs().sqrt() as f32).max(1e-3);
+    pub fn stroke(&mut self, contours: &Rc<Vec<Contour>>, style: &StrokeStyle, m: &Affine) {
+        let scale = detail_of(m);
         let i = self.strokes.next;
         self.strokes.next += 1;
-        let known = self.strokes.kept.get(i).is_some_and(|it| it.scale == scale && it.style == *style && it.contours == contours);
+        let same = |it: &Stroked| Rc::ptr_eq(&it.contours, contours) || it.contours == *contours;
+        let known = self.strokes.kept.get(i).is_some_and(|it| it.scale >= scale && it.scale < 2.0 * scale && it.style == *style && same(it));
         if !known {
-            let made = Stroked { contours: contours.to_vec(), style: style.clone(), scale, outline: stroked(contours, style, scale) };
+            let made = Stroked { contours: contours.clone(), style: style.clone(), scale, outline: stroked(contours, style, scale), flat: None };
             if i < self.strokes.kept.len() {
                 self.strokes.kept[i] = made;
             } else {
                 self.strokes.kept.push(made);
             }
         }
-        // Taken out for a moment, since `path` changes the rest.
-        if let Some(outline) = self.strokes.kept[i].outline.take() {
-            self.path(&outline, m);
-            self.strokes.kept[i].outline = Some(outline);
+        let it = &mut self.strokes.kept[i];
+        if known && it.flat.is_none() {
+            if let Some(outline) = &it.outline {
+                it.flat = Some(Flat::new(contours, it.scale, |to| to.path(outline, &Affine::IDENTITY)));
+            }
         }
+        // Taken out for a moment, since these change the rest.
+        let (outline, flat) = (it.outline.take(), it.flat.take());
+        match (&flat, &outline) {
+            (Some(flat), _) => self.flat(flat, m),
+            (None, Some(outline)) => self.path(outline, m),
+            _ => {}
+        }
+        let it = &mut self.strokes.kept[i];
+        it.outline = outline;
+        it.flat = flat;
     }
 
     fn path(&mut self, path: &sk::Path, m: &Affine) {
@@ -224,14 +321,14 @@ impl Outline {
     }
 
     /// Whether it is one polygon where every turn goes the same way, once around.
-    pub fn is_convex(&self) -> bool {
-        // Closer points than this are one point: where flattened curves meet there are slivers
-        // whose direction is only rounding.
-        const NEAR: f32 = 0.01;
+    pub fn is_convex(&self, near: f32) -> bool {
+        if let Some(known) = self.convex {
+            return known;
+        }
         if self.count != 1 {
             return false;
         }
-        let apart = |a: Point, b: Point| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() > NEAR;
+        let apart = |a: Point, b: Point| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() > near;
         let at = |it: &Corner| [f32::from_bits(it[0]), f32::from_bits(it[1])];
         let first = at(&self.corners[1]);
         let (mut last, mut edge, mut first_edge) = (first, [0.0f32; 2], [0.0f32; 2]);
@@ -265,6 +362,16 @@ impl Outline {
             edges += 1;
         }
         edges >= 3 && turns.join(edge, first_edge) && turns.sign != 0.0 && turns.x_flips <= 2
+    }
+}
+
+impl Flat {
+    fn new(of: &Rc<Vec<Contour>>, scale: f32, add: impl FnOnce(&mut Outline)) -> Flat {
+        let mut own = Outline::new();
+        own.detail = scale;
+        add(&mut own);
+        let is_convex = own.is_convex(NEAR / scale);
+        Flat { _of: of.clone(), scale, corners: own.corners, count: own.count, lost: own.lost, is_convex }
     }
 }
 

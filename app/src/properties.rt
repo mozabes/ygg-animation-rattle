@@ -4,6 +4,7 @@
 //! the source has per-axis easing), and spatial keyframes travel along their motion path at
 //! constant speed. A port of `src/player/properties.ts`.
 
+use std::cell::Cell;
 use crate::geometry::{cubic_length, cubic_point, cubic_t_at_length, from_flat, Cubic};
 use crate::format::*;
 use crate::scene::Contour;
@@ -85,9 +86,24 @@ macro_rules! keyed {
 }
 keyed!(ScalarKeyframeT, VectorKeyframeT, PathKeyframeT, ColorKeyframeT, GradientKeyframeT);
 
+thread_local! {
+    /// Whether anything with keyframes was looked up. What is made without that is the same in every frame.
+    static MOVES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Does something, and says whether it is the same in every frame.
+pub fn is_still<T>(make: impl FnOnce() -> T) -> (T, bool) {
+    let before = MOVES.with(|it| it.replace(false));
+    let made = make();
+    let moves = MOVES.with(|it| it.get());
+    MOVES.with(|it| it.set(before || moves));
+    (made, !moves)
+}
+
 /// Where `frame` falls: the segment index and linear progress, or a clamp to the first / last
 /// keyframe. A hold keyframe reports progress 0 for its whole segment.
 fn locate<T: Keyed>(kfs: &[T], frame: f64) -> (usize, f64) {
+    MOVES.with(|it| it.set(true));
     let n = kfs.len();
     if n == 1 || frame < kfs[0].time() {
         return (0, 0.0);

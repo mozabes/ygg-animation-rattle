@@ -1,0 +1,55 @@
+//! What is kept from one frame to the next, by the address of what it was made from.
+
+/// A hash table from addresses. An address has to stay in use for as long as it is in here.
+pub struct Kept<T> {
+    places: Vec<Option<(usize, T)>>,
+    count: usize,
+}
+
+impl<T> Kept<T> {
+    pub const fn new() -> Kept<T> {
+        Kept { places: Vec::new(), count: 0 }
+    }
+
+    /// Where it is, or the free place where it would go.
+    fn place(&self, address: usize) -> usize {
+        let most = self.places.len() - 1;
+        // Addresses are multiples of 8 or 16, and this mixes all of their bits into the ones that count.
+        let mixed = (address as u32).wrapping_mul(0x9e37_79b1);
+        let mut i = (mixed ^ (mixed >> 15)) as usize & most;
+        while let Some((own, _)) = &self.places[i] {
+            if *own == address {
+                break;
+            }
+            i = (i + 1) & most;
+        }
+        i
+    }
+
+    pub fn get<Q>(&self, of: *const Q) -> Option<&T> {
+        if self.count == 0 {
+            return None;
+        }
+        self.places[self.place(of as usize)].as_ref().map(|it| &it.1)
+    }
+
+    pub fn insert<Q>(&mut self, of: *const Q, value: T) {
+        // At most half of it is full.
+        if self.count * 2 >= self.places.len() {
+            let more = (self.places.len() * 2).max(64);
+            let old = std::mem::replace(&mut self.places, (0..more).map(|_| None).collect());
+            for it in old.into_iter().flatten() {
+                let i = self.place(it.0);
+                self.places[i] = Some(it);
+            }
+        }
+        let i = self.place(of as usize);
+        self.count += self.places[i].is_none() as usize;
+        self.places[i] = Some((of as usize, value));
+    }
+
+    pub fn clear(&mut self) {
+        self.places.clear();
+        self.count = 0;
+    }
+}

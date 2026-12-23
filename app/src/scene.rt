@@ -17,6 +17,8 @@
 //! * [`Node::Plane`]: draw `body` flat, then warp it into place with a 3x3 perspective matrix (a tilted 3D
 //!   layer).
 
+use std::rc::Rc;
+
 use crate::affine::Affine;
 use crate::space::{Camera, Mat3, Mat4};
 
@@ -104,9 +106,9 @@ pub struct StrokeStyle {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
     /// Contours are filled together (one path).
-    Fill { contours: Vec<Contour>, rule: FillRule },
+    Fill { contours: Rc<Vec<Contour>>, rule: FillRule },
     /// Contours are stroked as one path (a shape's contours do not double up; separate shapes are separate draws).
-    Stroke { contours: Vec<Contour>, style: StrokeStyle },
+    Stroke { contours: Rc<Vec<Contour>>, style: StrokeStyle },
     /// `0 0 w h` in local space (a solid layer).
     Rect { w: f64, h: f64 },
     /// The picture of `Animation.images[index]`, drawn at `0 0 w h` in local space, bilinear.

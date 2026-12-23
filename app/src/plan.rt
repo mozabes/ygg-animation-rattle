@@ -12,8 +12,9 @@
 //! A surface is only as large as what is on it, and has a place in the picture. A layer that is
 //! finished waits like a shape does, so that its parent's pass can go on.
 
+use std::rc::Rc;
 use crate::affine::Affine;
-use crate::outline::{Corner, HEAD, Outline, append};
+use crate::outline::{Corner, NEAR, HEAD, Outline, append};
 use crate::reach::{Area, reach_of};
 use crate::scene::*;
 use std::collections::HashMap;
@@ -525,16 +526,17 @@ impl Plan {
             let outline = std::slice::from_ref(c);
             // To grow or shrink it, its outline is added or taken away as a stroke of twice the width.
             let style = edge_style(mask);
+            let kept = Rc::new(vec![c.clone()]);
             self.outline.clear();
             self.outline.fill(outline, m);
             if mask.expansion > 0.0 {
-                self.outline.stroke(outline, &style, m);
+                self.outline.stroke(&kept, &style, m);
             }
             self.white(one);
             if mask.expansion < 0.0 {
                 let edge = self.take();
                 self.outline.clear();
-                self.outline.stroke(outline, &style, m);
+                self.outline.stroke(&kept, &style, m);
                 self.white(edge);
                 self.put(Put::Outside, one, edge, [1.0, 0.0, 0.0]);
                 self.give_back(edge);
@@ -604,7 +606,7 @@ impl Plan {
                     if let Some(c) = &mask.contour {
                         self.outline.fill(std::slice::from_ref(c), &mask.transform);
                         if mask.expansion > 0.0 {
-                            self.outline.stroke(std::slice::from_ref(c), &edge_style(mask), &mask.transform);
+                            self.outline.stroke(&Rc::new(vec![c.clone()]), &edge_style(mask), &mask.transform);
                         }
                     }
                     match mask.mode {
@@ -723,7 +725,7 @@ impl Plan {
         match &d.shape {
             Shape::Fill { contours, rule } => {
                 even_odd = *rule == FillRule::EvenOdd;
-                self.outline.fill(contours, &d.transform);
+                self.outline.fill_kept(contours, &d.transform);
             }
             Shape::Stroke { contours, style } => self.outline.stroke(contours, style, &d.transform),
             Shape::Rect { w, h } => self.outline.rect(*w, *h, &d.transform),
@@ -751,7 +753,7 @@ impl Plan {
             return;
         }
         self.shapes.push(paint);
-        let is_convex = self.outline.is_convex();
+        let is_convex = self.outline.is_convex(NEAR);
         if !is_convex {
             loose.extend_from_slice(&box_of([x0, y0, x1, y1], shape));
         }

@@ -8,6 +8,7 @@ mod eval;
 mod format;
 mod geometry;
 mod gpu;
+mod kept;
 mod modifiers;
 mod outline;
 mod plan;

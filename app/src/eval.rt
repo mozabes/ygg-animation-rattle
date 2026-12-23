@@ -4,6 +4,7 @@
 
 use crate::boolean::{BooleanOp, combine_paths};
 use crate::geometry::*;
+use crate::kept::Kept;
 use crate::modifiers::{offset_path, pucker_bloat, twist, zig_zag};
 use crate::properties::*;
 use crate::space3::*;
@@ -297,6 +298,28 @@ fn shapes_of(layer: &LayerT) -> &[ShapeT] {
     }
 }
 
+/// What a shape layer draws, in its own space.
+struct Still {
+    nodes: Vec<Node>,
+    paints: usize,
+}
+
+impl Still {
+    fn draw(&self, out: &mut Vec<Node>, world: Affine, alpha: f64, blend: sc::Blend) {
+        for node in &self.nodes {
+            if let Node::Draw(it) = node {
+                out.push(Node::Draw(sc::Draw {
+                    shape: it.shape.clone(),
+                    transform: world.mul(&it.transform),
+                    paint: it.paint.clone(),
+                    alpha: (alpha * it.alpha as f64) as f32,
+                    blend,
+                }));
+            }
+        }
+    }
+}
+
 impl<'a> Eval<'a> {
     fn render_comp(&self, out: &mut Vec<Node>, inside: Inside, layers: &'a [LayerT], frame: f64, alpha: f64) {
         let comp = Comp {
@@ -374,20 +397,29 @@ impl<'a> Eval<'a> {
         let filters = device_filters(layer, world, frame);
         let filtered = !filters.is_empty();
         let op = blend_of(layer.blend_mode);
-        let shapes = if is_shape_layer(layer) { Some(build_shapes(shapes_of(layer), frame)) } else { None };
+        let still = if is_shape_layer(layer) { self.still(comp, layer) } else { None };
+        let shapes = if is_shape_layer(layer) && still.is_none() { Some(build_shapes(shapes_of(layer), frame)) } else { None };
+        let paints = match &still {
+            Some(it) => it.paints,
+            None => paint_count(layer, shapes.as_ref()),
+        };
+        let draw = |out: &mut Vec<Node>, alpha: f64, blend: sc::Blend| match &still {
+            Some(it) => it.draw(out, world, alpha, blend),
+            None => self.draw_content(out, comp, layer, world, alpha, blend, shapes.as_ref()),
+        };
 
         // Partial opacity only needs the layer flattened first when two paints can overlap.
-        if !has_masks && !has_matte && !filtered && (opacity >= 1.0 || paint_count(layer, shapes.as_ref()) <= 1) {
-            self.draw_content(out, comp, layer, world, opacity.min(1.0), op, shapes.as_ref());
+        if !has_masks && !has_matte && !filtered && (opacity >= 1.0 || paints <= 1) {
+            draw(out, opacity.min(1.0), op);
             return;
         }
         // One plain mask on a layer that makes a single paint: clip to the outline and draw.
-        if has_masks && !has_matte && !filtered && masks.len() == 1 && paint_count(layer, shapes.as_ref()) <= 1 {
+        if has_masks && !has_matte && !filtered && masks.len() == 1 && paints <= 1 {
             match mask_outline(masks[0], frame) {
                 MaskClip::Nothing => return,
                 MaskClip::Outline(clip) => {
                     let mut body = Vec::new();
-                    self.draw_content(&mut body, comp, layer, world, opacity.min(1.0), op, shapes.as_ref());
+                    draw(&mut body, opacity.min(1.0), op);
                     out.push(Node::Clip(sc::Clip { transform: world, contours: vec![clip], body }));
                     return;
                 }
@@ -396,10 +428,27 @@ impl<'a> Eval<'a> {
         }
         // Composite the layer on its own: content at full opacity, then masks, matte, opacity.
         let mut body = Vec::new();
-        self.draw_content(&mut body, comp, layer, world, 1.0, sc::Blend::Normal, shapes.as_ref());
+        draw(&mut body, 1.0, sc::Blend::Normal);
         let scene_masks = masks.iter().map(|m| scene_mask(m, world, frame)).collect();
         let matte = if has_matte { Some(self.scene_matte(comp, layer)) } else { None };
         out.push(Node::Isolated(sc::Isolated { opacity: opacity as f32, blend: op, body, masks: scene_masks, filters, matte }));
+    }
+
+    /// What a shape layer draws, if nothing in it changes from one frame to the next.
+    fn still(&self, comp: &Comp<'a>, layer: &'a LayerT) -> Option<Rc<Still>> {
+        let place = layer as *const LayerT;
+        if let Some(known) = STILL.with(|it| it.borrow().get(place).cloned()) {
+            return known;
+        }
+        let (made, is_still) = is_still(|| {
+            let shapes = build_shapes(shapes_of(layer), comp.frame);
+            let mut nodes = Vec::new();
+            self.draw_content(&mut nodes, comp, layer, Affine::IDENTITY, 1.0, sc::Blend::Normal, Some(&shapes));
+            Still { nodes, paints: paint_count(layer, Some(&shapes)) }
+        });
+        let made = if is_still { Some(Rc::new(made)) } else { None };
+        STILL.with(|it| it.borrow_mut().insert(place, made.clone()));
+        made
     }
 
     /// A tilted 3D layer: drawn flat with its masks, warped into place, then matted and composited.
@@ -472,7 +521,7 @@ impl<'a> Eval<'a> {
                 let element = element.borrow();
                 let m = &element.matrix;
                 let pad = pad * m.a.hypot(m.b).max(m.c.hypot(m.d));
-                for c in &element.paths {
+                for c in element.paths.iter() {
                     for p in c.v.iter().chain(&c.i).chain(&c.o) {
                         add(m, *p, pad);
                     }
@@ -637,7 +686,7 @@ fn scene_mask(mask: &MaskT, world: Affine, frame: f64) -> sc::Mask {
 // ─── Shapes ──────────────────────────────────────────────────────────────
 
 struct Elem {
-    paths: ShapePaths,
+    paths: Rc<ShapePaths>,
     /// Layer-space matrix of the shape's group.
     matrix: Affine,
 }
@@ -739,7 +788,7 @@ fn walk<'a>(source: &[Item<'a>], matrix: Affine, opacity: f64, st: &mut ShapeSta
                 own_styles.push(st.styles.len() - 1);
             }
             ShapeItemT::RectShape(_) | ShapeItemT::EllipseShape(_) | ShapeItemT::PathShape(_) | ShapeItemT::PolystarShape(_) => {
-                let elem: ElemRef = Rc::new(RefCell::new(Elem { paths: geometry(shape, st.frame), matrix }));
+                let elem: ElemRef = Rc::new(RefCell::new(Elem { paths: geometry_once(shape, st.frame), matrix }));
                 for s in st.styles.iter_mut().filter(|s| !s.closed) {
                     s.elements.push(elem.clone());
                 }
@@ -766,6 +815,17 @@ fn walk<'a>(source: &[Item<'a>], matrix: Affine, opacity: f64, st: &mut ShapeSta
     for i in own_modifiers {
         st.modifiers[i].closed = true;
     }
+}
+
+/// A shape without keyframes is the same one each time, which the renderer knows by its address.
+fn geometry_once(s: &ShapeT, frame: f64) -> Rc<ShapePaths> {
+    let place = s as *const ShapeT;
+    if let Some(known) = GEOMETRY.with(|it| it.borrow().get(place).cloned()) {
+        return known.unwrap_or_else(|| Rc::new(geometry(s, frame)));
+    }
+    let (made, is_still) = is_still(|| Rc::new(geometry(s, frame)));
+    GEOMETRY.with(|it| it.borrow_mut().insert(place, if is_still { Some(made.clone()) } else { None }));
+    made
 }
 
 fn geometry(s: &ShapeT, frame: f64) -> ShapePaths {
@@ -803,7 +863,7 @@ fn geometry(s: &ShapeT, frame: f64) -> ShapePaths {
 fn apply_modifier(m: &Modifier<'_>, frame: f64) {
     match &m.shape.item {
         ShapeItemT::TrimShape(t) => {
-            let inputs: Vec<ShapePaths> = m.shapes.iter().map(|e| e.borrow().paths.clone()).collect();
+            let inputs: Vec<ShapePaths> = m.shapes.iter().map(|e| (*e.borrow().paths).clone()).collect();
             let trimmed = trim_shapes(
                 &inputs,
                 resolve_scalar(&t.start, frame, 0.0),
@@ -812,7 +872,7 @@ fn apply_modifier(m: &Modifier<'_>, frame: f64) {
                 t.mode == TrimMode::Individually,
             );
             for (e, paths) in m.shapes.iter().zip(trimmed) {
-                e.borrow_mut().paths = paths;
+                e.borrow_mut().paths = Rc::new(paths);
             }
         }
         ShapeItemT::RoundedCornersShape(r) => {
@@ -852,7 +912,7 @@ fn apply_modifier(m: &Modifier<'_>, frame: f64) {
             if angle != 0.0 {
                 for e in &m.shapes {
                     let mut e = e.borrow_mut();
-                    e.paths = twist(&e.paths, angle, centre);
+                    e.paths = Rc::new(twist(&e.paths, angle, centre));
                 }
             }
         }
@@ -864,7 +924,7 @@ fn apply_modifier(m: &Modifier<'_>, frame: f64) {
 fn change_each(m: &Modifier<'_>, change: impl Fn(&Contour) -> Contour) {
     for e in &m.shapes {
         let mut e = e.borrow_mut();
-        e.paths = e.paths.iter().map(|p| change(p)).collect();
+        e.paths = Rc::new(e.paths.iter().map(|p| change(p)).collect());
     }
 }
 
@@ -878,19 +938,19 @@ fn merge_paths(shapes: &[ElemRef], item: &MergePathsShapeT) {
         return;
     }
     let Some(inverse) = base.borrow().matrix.invert() else { return };
-    let mut operands = vec![std::mem::take(&mut base.borrow_mut().paths)];
+    let mut operands = vec![Rc::unwrap_or_clone(std::mem::take(&mut base.borrow_mut().paths))];
     for e in others.iter().rev() {
         let mut e = e.borrow_mut();
         let to_base = inverse.mul(&e.matrix);
         operands.push(std::mem::take(&mut e.paths).iter().map(|p| transform_path(p, &to_base)).collect());
     }
-    base.borrow_mut().paths = match item.mode {
+    base.borrow_mut().paths = Rc::new(match item.mode {
         MergeMode::Merge => operands.into_iter().flatten().collect(),
         MergeMode::Subtract => combine_once(item, operands, BooleanOp::Subtract),
         MergeMode::Intersect => combine_once(item, operands, BooleanOp::Intersect),
         MergeMode::Exclude => combine_once(item, operands, BooleanOp::Exclude),
         _ => combine_once(item, operands, BooleanOp::Add),
-    };
+    });
 }
 
 struct Merged {
@@ -904,6 +964,9 @@ thread_local! {
     /// comparing what it is made from only that number. What is found is always compared, so an
     /// entry that a closed animation left can't be mistaken for another's.
     static MERGES: RefCell<HashMap<usize, Merged>> = RefCell::new(HashMap::new());
+    /// For the layers and shapes that were seen, what is the same in every frame, or `None`.
+    static STILL: RefCell<Kept<Option<Rc<Still>>>> = const { RefCell::new(Kept::new()) };
+    static GEOMETRY: RefCell<Kept<Option<Rc<ShapePaths>>>> = const { RefCell::new(Kept::new()) };
 }
 
 fn combine_once(item: &MergePathsShapeT, operands: Vec<ShapePaths>, op: BooleanOp) -> ShapePaths {
@@ -924,6 +987,8 @@ fn combine_once(item: &MergePathsShapeT, operands: Vec<ShapePaths>, op: BooleanO
 /// Lets go of what is kept between frames.
 pub fn forget() {
     MERGES.with(|it| it.borrow_mut().clear());
+    STILL.with(|it| it.borrow_mut().clear());
+    GEOMETRY.with(|it| it.borrow_mut().clear());
 }
 
 // ─── Repeaters ───────────────────────────────────────────────────────────
@@ -1033,19 +1098,23 @@ fn draw_style(out: &mut Vec<Node>, style: &Style<'_>, world: Affine, frame: f64,
     let Some(inv) = style.matrix.invert() else { return };
     let transform = world.mul(&style.matrix);
     // Elements' contours in the style's own space (the space the canvas strokes in).
-    let relative = |e: &Elem| -> ShapePaths {
+    let relative = |e: &Elem| -> Rc<ShapePaths> {
         let rel = inv.mul(&e.matrix);
         if rel.is_identity() {
             e.paths.clone()
         } else {
-            e.paths.iter().map(|p| transform_path(p, &rel)).collect()
+            Rc::new(e.paths.iter().map(|p| transform_path(p, &rel)).collect())
         }
+    };
+    let together = || match &style.elements[..] {
+        [one] => relative(&one.borrow()),
+        all => Rc::new(all.iter().flat_map(|e| Rc::unwrap_or_clone(relative(&e.borrow()))).collect()),
     };
     let alpha_of = |op: &ScalarValueT| (alpha * style.opacity * (resolve_scalar(op, frame, 100.0) / 100.0)).clamp(0.0, 1.0) as f32;
     match &style.shape.item {
         ShapeItemT::FillShape(f) => {
             let c = resolve_color(&f.color, frame);
-            let contours: Vec<Contour> = style.elements.iter().flat_map(|e| relative(&e.borrow())).collect();
+            let contours = together();
             out.push(Node::Draw(sc::Draw {
                 shape: sc::Shape::Fill { contours, rule: rule_of(f.rule) },
                 transform,
@@ -1055,7 +1124,7 @@ fn draw_style(out: &mut Vec<Node>, style: &Style<'_>, world: Affine, frame: f64,
             }));
         }
         ShapeItemT::GradientFillShape(g) => {
-            let contours: Vec<Contour> = style.elements.iter().flat_map(|e| relative(&e.borrow())).collect();
+            let contours = together();
             out.push(Node::Draw(sc::Draw {
                 shape: sc::Shape::Fill { contours, rule: rule_of(g.rule) },
                 transform,
