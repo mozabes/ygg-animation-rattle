@@ -6,7 +6,7 @@ import { extname, join, resolve } from "node:path";
 
 const PROJECTS = resolve(import.meta.dirname, "../..");
 const puppeteer = createRequire(join(PROJECTS, "ygg-animation/package.json"))("puppeteer-core");
-const TYPES = { ".js": "text/javascript", ".wasm": "application/wasm", ".png": "image/png" };
+const TYPES = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".png": "image/png" };
 
 /** `folders` adds more places to load files from, each under its own name. */
 export async function openPage(folders = {}) {
