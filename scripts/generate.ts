@@ -80,7 +80,7 @@ function shape({ name, type, initial }: Field, slot: number): { type: string; in
 
 const out: string[] = [
   "//! Made by scripts/generate.ts from ygg-animation's schema/animation.fbs. Don't change it by hand.",
-  "", "use crate::read::Reader;", "",
+  "", "use crate::read::{Collect, Reader};", "",
 ];
 for (const it of kinds) {
   if (it.kind === "enum") {

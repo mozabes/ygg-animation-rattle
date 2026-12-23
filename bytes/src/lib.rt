@@ -119,7 +119,7 @@ pub fn field(data: &[u8], table: usize, number: u16, size: usize) -> Field
 
 /// The list at `at`, whose items have `size` bytes each.
 pub fn list(data: &[u8], at: usize, size: u16) -> Option<List>
-    ensures { (it : _) → result ≡ Some it → it.start + it.count * size ≤ length data.now }
+    ensures { (it : _) → result ≡ Some it → (it.start + it.count * size ≤ length data.now) × (it.count < 4294967296) }
 {
     match read_u32(data, at) {
         Some(count) => {
@@ -127,5 +127,159 @@ pub fn list(data: &[u8], at: usize, size: u16) -> Option<List>
             if fits(data, at + 4, count * (size as usize)) { Some(List { start: at + 4, count }) } else { None }
         }
         None => None,
+    }
+}
+
+/// The bytes of a list whose items have one byte each.
+pub fn bytes_of(data: &[u8], it: List) -> &[u8] {
+    if fits(data, it.start, it.count) { &data[it.start..it.start + it.count] } else { &[] }
+}
+
+// ─── Reading a file whose offsets may lead anywhere ──────────────────────
+
+/// The deepest that tables may be inside each other.
+pub const DEEPEST: u32 = 64;
+/// How much a file may make in memory. Two offsets can lead to one place, so without a limit a
+/// small file could make something endless.
+pub const MOST: usize = 0x1000_0000;
+/// What each table takes of that at least.
+pub const TABLE: usize = 64;
+
+/// Reads the fields of tables, and remembers whether anything was wrong. Nothing here has to be
+/// called in any order: whatever the calls and the bytes are, none can crash.
+#[derive(Drop)]
+pub struct Reader<'a> {
+    pub data: &'a [u8],
+    pub depth: u32,
+    pub left: usize,
+    pub damaged: bool,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(data: &'a [u8]) -> Reader<'a> {
+        Reader { data, depth: 0, left: MOST, damaged: false }
+    }
+
+    /// Goes into a table. After a refusal, the whole file is refused. Each table takes some of what
+    /// is left, and there is never more, so a file can't lead from table to table for ever.
+    pub fn enter(&mut self) -> bool
+        ensures deep { result ≡ true → (self.old.depth < 64) × (self.new.depth ≡ self.old.depth + 1) }
+        ensures less { result ≡ true → self.new.left + 64 ≤ self.old.left }
+        ensures refused { result ≡ false → self.new.damaged ≡ true }
+        ensures data { self.new.data ≡ self.old.data }
+    {
+        if self.damaged || self.depth >= DEEPEST || self.left < TABLE {
+            self.damaged = true;
+            return false;
+        }
+        self.depth += 1;
+        self.left -= TABLE;
+        true
+    }
+
+    pub fn leave(&mut self)
+        ensures data { self.new.data ≡ self.old.data }
+        ensures left { self.new.left ≡ self.old.left }
+    {
+        if self.depth > 0 {
+            self.depth -= 1;
+        }
+    }
+
+    pub fn field(&mut self, table: usize, number: u16, size: usize) -> Option<usize>
+        ensures inside { (it : _) → result ≡ Some it → it + size ≤ length self.old.data.now }
+        ensures data { self.new.data ≡ self.old.data }
+        ensures left { self.new.left ≡ self.old.left }
+    {
+        match field(self.data, table, number, size) {
+            Field::Absent => None,
+            Field::At(at) => Some(at),
+            Field::Damaged => {
+                self.damaged = true;
+                None
+            }
+        }
+    }
+
+    /// Where the table is that a field leads to.
+    pub fn table(&mut self, table: usize, number: u16) -> Option<usize>
+        ensures inside { (it : _) → result ≡ Some it → it ≤ length self.old.data.now }
+        ensures data { self.new.data ≡ self.old.data }
+        ensures left { self.new.left ≡ self.old.left }
+    {
+        match self.field(table, number, 4) {
+            Some(at) => {
+                let to = follow(self.data, at);
+                if to.is_none() {
+                    self.damaged = true;
+                }
+                to
+            }
+            None => None,
+        }
+    }
+
+    /// The list that a field leads to. `memory` is what each item takes once it is read.
+    pub fn list(&mut self, table: usize, number: u16, size: u16, memory: u32) -> Option<List>
+        ensures inside { (it : _) → result ≡ Some it → it.start + it.count * size ≤ length self.old.data.now }
+        ensures paid { (it : _) → result ≡ Some it → self.new.left + it.count * memory ≤ self.old.left }
+        ensures data { self.new.data ≡ self.old.data }
+    {
+        match self.table(table, number) {
+            Some(at) => match list(self.data, at, size) {
+                Some(found) => {
+                    let whole = found.count * memory as usize;
+                    if whole <= self.left {
+                        self.left -= whole;
+                        Some(found)
+                    } else {
+                        self.damaged = true;
+                        None
+                    }
+                }
+                None => {
+                    self.damaged = true;
+                    None
+                }
+            },
+            None => None,
+        }
+    }
+
+    pub fn u32_at(&mut self, at: usize) -> u32 {
+        match read_u32(self.data, at) {
+            Some(it) => it,
+            None => {
+                self.damaged = true;
+                0
+            }
+        }
+    }
+
+    pub fn u32(&mut self, table: usize, number: u16, initial: u32) -> u32 {
+        match self.field(table, number, 4) {
+            Some(at) => self.u32_at(at),
+            None => initial,
+        }
+    }
+
+    pub fn u16(&mut self, table: usize, number: u16, initial: u16) -> u16 {
+        match self.field(table, number, 2) {
+            Some(at) => match read_u16(self.data, at) {
+                Some(it) => it,
+                None => initial,
+            },
+            None => initial,
+        }
+    }
+
+    pub fn u8(&mut self, table: usize, number: u16, initial: u8) -> u8 {
+        match self.field(table, number, 1) {
+            Some(at) => match read_u8(self.data, at) {
+                Some(it) => it,
+                None => initial,
+            },
+            None => initial,
+        }
     }
 }

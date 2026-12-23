@@ -1,7 +1,7 @@
 //! The functions that the page calls. `web/player.js` is its half.
 
 use crate::eval::{Frame, evaluate};
-use crate::format::AnimationT;
+use crate::format::{AnimationT, Feature};
 use crate::gpu::Renderer;
 use ygg_web::gpu::{Texture, size};
 
@@ -61,6 +61,14 @@ pub unsafe extern "C" fn fact(player: *const Player, which: u32) -> f64 {
         3 => it.in_point,
         _ => it.out_point,
     }) as f64
+}
+
+/// What the file has that isn't drawn: 1 for expressions, whose properties keep the values that they
+/// have without them, and 2 for text.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn left_out(player: *const Player) -> u32 {
+    let features = unsafe { (*player).animation.required_features.as_deref().unwrap_or(&[]) };
+    features.contains(&Feature::Expressions) as u32 + 2 * features.contains(&Feature::Text) as u32
 }
 
 #[unsafe(no_mangle)]

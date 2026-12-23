@@ -1,14 +1,9 @@
 //! Turns the bytes of a `.yggab` file into an animation. `format.rt` says which tables there are,
-//! and the `bytes` crate does every read.
+//! and the `bytes` crate, which has a proof, does every read.
 
-use bytes::{Field, List, field, follow, list, read_u16, read_u32, read_u8};
+use bytes::{List, bytes_of, follow, read_u16};
+pub use bytes::Reader;
 use crate::format::*;
-
-/// The deepest that tables may be inside each other.
-const DEEPEST: u32 = 64;
-/// How much a file may make in memory. Two offsets can lead to one place, so without a limit a
-/// small file could make something endless.
-const MOST: usize = 1 << 28;
 
 /// What went wrong, in the TypeScript reader's words where it has them.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,155 +24,71 @@ impl Problem {
     }
 }
 
-pub struct Reader<'a> {
-    data: &'a [u8],
-    depth: u32,
-    left: usize,
-    damaged: bool,
+/// The reads that make something. Where they read and how much they may make is up to `Reader`.
+pub trait Collect<'a> {
+    fn f32_at(&mut self, at: usize) -> f32;
+    fn f32(&mut self, table: usize, number: u16, initial: f32) -> f32;
+    fn i32(&mut self, table: usize, number: u16, initial: i32) -> i32;
+    fn i8(&mut self, table: usize, number: u16, initial: i8) -> i8;
+    fn bool(&mut self, table: usize, number: u16, initial: bool) -> bool;
+    fn u8s(&mut self, table: usize, number: u16) -> Option<Vec<u8>>;
+    fn i16s(&mut self, table: usize, number: u16) -> Option<Vec<i16>>;
+    fn f32s(&mut self, table: usize, number: u16) -> Option<Vec<f32>>;
+    fn text(&mut self, table: usize, number: u16) -> Option<String>;
+    fn structs<T>(&mut self, table: usize, number: u16, size: u16, read: fn(&mut Reader<'a>, usize) -> T) -> Option<Vec<T>>;
+    fn tables<T>(&mut self, table: usize, number: u16, read: fn(&mut Reader<'a>, usize) -> T) -> Option<Vec<T>>;
 }
 
-impl<'a> Reader<'a> {
-    /// Goes into a table. After a refusal, the whole file is refused.
-    pub fn enter(&mut self) -> bool {
-        if self.damaged || self.depth == DEEPEST {
-            self.damaged = true;
-            return false;
-        }
-        self.depth += 1;
-        self.spend(64);
-        true
+impl<'a> Collect<'a> for Reader<'a> {
+    fn f32_at(&mut self, at: usize) -> f32 {
+        f32::from_bits(self.u32_at(at))
     }
 
-    pub fn leave(&mut self) {
-        self.depth -= 1;
+    fn f32(&mut self, table: usize, number: u16, initial: f32) -> f32 {
+        f32::from_bits(self.u32(table, number, initial.to_bits()))
     }
 
-    fn spend(&mut self, bytes: usize) -> bool {
-        if bytes > self.left {
-            self.damaged = true;
-            return false;
-        }
-        self.left -= bytes;
-        true
-    }
-
-    fn sure<T: Default>(&mut self, value: Option<T>) -> T {
-        if value.is_none() {
-            self.damaged = true;
-        }
-        value.unwrap_or_default()
-    }
-
-    pub fn field(&mut self, table: usize, number: u16, size: usize) -> Option<usize> {
-        match field(self.data, table, number, size) {
-            Field::Absent => None,
-            Field::At(at) => Some(at),
-            Field::Damaged => {
-                self.damaged = true;
-                None
-            }
-        }
-    }
-
-    pub fn table(&mut self, table: usize, number: u16) -> Option<usize> {
-        let at = self.field(table, number, 4)?;
-        let to = follow(self.data, at);
-        self.damaged |= to.is_none();
-        to
-    }
-
-    /// `memory` is what each item takes once it is read.
-    fn list(&mut self, table: usize, number: u16, size: u16, memory: usize) -> Option<List> {
-        let at = self.table(table, number)?;
-        let found = list(self.data, at, size);
-        self.damaged |= found.is_none();
-        let found = found?;
-        if self.spend(found.count * memory) { Some(found) } else { None }
-    }
-
-    pub fn f32_at(&mut self, at: usize) -> f32 {
-        let bits = read_u32(self.data, at);
-        f32::from_bits(self.sure(bits))
-    }
-
-    pub fn f32(&mut self, table: usize, number: u16, initial: f32) -> f32 {
-        match self.field(table, number, 4) {
-            Some(at) => self.f32_at(at),
-            None => initial,
-        }
-    }
-
-    pub fn u32(&mut self, table: usize, number: u16, initial: u32) -> u32 {
-        match self.field(table, number, 4) {
-            Some(at) => {
-                let found = read_u32(self.data, at);
-                self.sure(found)
-            }
-            None => initial,
-        }
-    }
-
-    pub fn i32(&mut self, table: usize, number: u16, initial: i32) -> i32 {
+    fn i32(&mut self, table: usize, number: u16, initial: i32) -> i32 {
         self.u32(table, number, initial as u32) as i32
     }
 
-    pub fn u16(&mut self, table: usize, number: u16, initial: u16) -> u16 {
-        match self.field(table, number, 2) {
-            Some(at) => {
-                let found = read_u16(self.data, at);
-                self.sure(found)
-            }
-            None => initial,
-        }
-    }
-
-    pub fn u8(&mut self, table: usize, number: u16, initial: u8) -> u8 {
-        match self.field(table, number, 1) {
-            Some(at) => {
-                let found = read_u8(self.data, at);
-                self.sure(found)
-            }
-            None => initial,
-        }
-    }
-
-    pub fn i8(&mut self, table: usize, number: u16, initial: i8) -> i8 {
+    fn i8(&mut self, table: usize, number: u16, initial: i8) -> i8 {
         self.u8(table, number, initial as u8) as i8
     }
 
-    pub fn bool(&mut self, table: usize, number: u16, initial: bool) -> bool {
+    fn bool(&mut self, table: usize, number: u16, initial: bool) -> bool {
         self.u8(table, number, initial as u8) != 0
     }
 
-    pub fn u8s(&mut self, table: usize, number: u16) -> Option<Vec<u8>> {
-        let List { start, count } = self.list(table, number, 1, 1)?;
-        Some(self.data[start..start + count].to_vec())
+    fn u8s(&mut self, table: usize, number: u16) -> Option<Vec<u8>> {
+        let found = self.list(table, number, 1, 1)?;
+        Some(bytes_of(self.data, found).to_vec())
     }
 
-    pub fn i16s(&mut self, table: usize, number: u16) -> Option<Vec<i16>> {
+    fn i16s(&mut self, table: usize, number: u16) -> Option<Vec<i16>> {
         let List { start, count } = self.list(table, number, 2, 2)?;
         Some((0..count).map(|i| read_u16(self.data, start + 2 * i).unwrap_or(0) as i16).collect())
     }
 
-    pub fn f32s(&mut self, table: usize, number: u16) -> Option<Vec<f32>> {
+    fn f32s(&mut self, table: usize, number: u16) -> Option<Vec<f32>> {
         let List { start, count } = self.list(table, number, 4, 4)?;
-        Some((0..count).map(|i| f32::from_bits(read_u32(self.data, start + 4 * i).unwrap_or(0))).collect())
+        Some((0..count).map(|i| self.f32_at(start + 4 * i)).collect())
     }
 
-    pub fn text(&mut self, table: usize, number: u16) -> Option<String> {
+    fn text(&mut self, table: usize, number: u16) -> Option<String> {
         let bytes = self.u8s(table, number)?;
         let text = String::from_utf8(bytes).ok();
         self.damaged |= text.is_none();
         text
     }
 
-    pub fn structs<T>(&mut self, table: usize, number: u16, size: u16, read: fn(&mut Reader<'a>, usize) -> T) -> Option<Vec<T>> {
-        let List { start, count } = self.list(table, number, size, size as usize)?;
+    fn structs<T>(&mut self, table: usize, number: u16, size: u16, read: fn(&mut Reader<'a>, usize) -> T) -> Option<Vec<T>> {
+        let List { start, count } = self.list(table, number, size, size as u32)?;
         Some((0..count).map(|i| read(self, start + i * size as usize)).collect())
     }
 
-    pub fn tables<T>(&mut self, table: usize, number: u16, read: fn(&mut Reader<'a>, usize) -> T) -> Option<Vec<T>> {
-        let List { start, count } = self.list(table, number, 4, size_of::<T>())?;
+    fn tables<T>(&mut self, table: usize, number: u16, read: fn(&mut Reader<'a>, usize) -> T) -> Option<Vec<T>> {
+        let List { start, count } = self.list(table, number, 4, size_of::<T>() as u32)?;
         let mut made = Vec::with_capacity(count);
         for i in 0..count {
             let Some(at) = follow(self.data, start + 4 * i) else {
@@ -195,7 +106,7 @@ pub fn decode(data: &[u8]) -> Result<AnimationT, Problem> {
     if data.len() < 8 || data[4..8] != *b"YGGA" {
         return Err(Problem::NotAnAnimation);
     }
-    let mut r = Reader { data, depth: 0, left: MOST, damaged: false };
+    let mut r = Reader::new(data);
     let Some(root) = follow(data, 0) else { return Err(Problem::Damaged) };
     let mut made = animation(&mut r, root);
     if r.damaged {

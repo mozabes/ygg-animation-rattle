@@ -126,6 +126,11 @@ function App() {
 
       <main className={styles.stage}>
         {problem && <Text role="alert">{problem}</Text>}
+        {!problem && !!facts?.leftOut.length && (
+          <Text className={styles.note}>
+            This file has {facts.leftOut.join(' and ')}, which the Rattle player doesn&apos;t draw yet, so the two differ.
+          </Text>
+        )}
         <div className={styles.pair} hidden={!!problem} style={{ '--shape': facts ? facts.width / facts.height : 1.6 } as CSSProperties}>
           {figure(mine, 'Rattle', times?.rattle)}
           {figure(other, 'TypeScript', times?.typescript)}

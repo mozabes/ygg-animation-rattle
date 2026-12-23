@@ -1,6 +1,6 @@
 //! Made by scripts/generate.ts from ygg-animation's schema/animation.fbs. Don't change it by hand.
 
-use crate::read::Reader;
+use crate::read::{Collect, Reader};
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct GradientType(pub i8);

@@ -4,6 +4,8 @@ export interface Player {
   frameRate: number;
   inPoint: number;
   outPoint: number;
+  /** What the file has that this player doesn't draw yet. */
+  leftOut: string[];
   draw(frame: number): void;
   evaluate(frame: number): number;
   finished(): Promise<undefined>;

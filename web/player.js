@@ -65,6 +65,8 @@ export async function createPlayer(canvas, bytes, module) {
   const [width, height, frameRate, inPoint, outPoint] = [0, 1, 2, 3, 4].map((which) => its.fact(player, which));
   return {
     width, height, frameRate, inPoint, outPoint,
+    /** What the file has that this player doesn't draw yet. */
+    leftOut: ["expressions", "text"].filter((_, i) => its.left_out(player) >> i & 1),
     /** Draws a frame, fitted into the canvas's pixels. */
     draw: (frame) => its.draw(player, frame),
     /** Works a frame out without drawing it, and returns how many things are in it. */
