@@ -8,6 +8,7 @@ export interface Player {
   leftOut: string[];
   draw(frame: number): void;
   evaluate(frame: number): number;
+  plan(frame: number): number;
   finished(): Promise<undefined>;
   close(): void;
 }

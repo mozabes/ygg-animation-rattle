@@ -10,7 +10,9 @@ npm run dev      # localhost:5204, beside the TypeScript player
 npm test         # needs Chromium with WebGPU, and Rust for the comparison
 npm run prove    # checks the proof
 npm run break    # breaks the proved code eight ways, and checks that the prover refuses each
+npm run stress   # makes eight heavy scenes in build/stress
 npm run bench -- FOLDER   # times the three players on a folder of .yggab files
+npm run profile -- FILE   # says which functions the time goes to
 ```
 
 It needs `../ygg-rattle-wasm` with a built Rattle compiler where that repo expects one, a built

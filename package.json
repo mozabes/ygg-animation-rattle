@@ -9,6 +9,8 @@
     "generate": "node --experimental-strip-types --no-warnings scripts/generate.ts",
     "rattle": "npm --prefix ../ygg-rattle-wasm run -s build -- $PWD/app/src/main.rt $PWD/public/player.wasm --with bytes=$PWD/bytes/src/lib.rt --with tiny_skia_path=$PWD/stroke/src/lib.rt",
     "bench": "node scripts/bench.mjs",
+    "stress": "../ygg-animation/node_modules/.bin/tsx scripts/stress.ts",
+    "profile": "node scripts/profile.mjs",
     "prove": "npm --prefix ../ygg-rattle-wasm run -s prove -- $PWD/bytes",
     "break": "node scripts/break.mjs",
     "oracle": "cargo build --release --manifest-path oracle/Cargo.toml",

@@ -11,6 +11,7 @@ const args = process.argv.slice(2);
 const option = (name, initial) => args.find((it) => it.startsWith(`--${name}=`))?.split("=")[1] ?? initial;
 const folder = resolve(args.find((it) => !it.startsWith("--")) ?? "build/heavy/720");
 const frames = Number(option("frames", 12));
+const passes = Number(option("passes", 4));
 const players = option("only", "rattle,rust,typescript").split(",");
 
 const { page, problems, close } = await openPage({ files: folder });
@@ -24,7 +25,7 @@ await page.evaluate(async () => {
       const canvas = pick();
       const player = await createPlayer(canvas, bytes, loadModule("/ygg-animation-rattle/public/player.wasm"));
       [canvas.width, canvas.height] = [player.width, player.height];
-      return { ...player, evaluate: player.evaluate, flush: player.finished };
+      return { ...player, flush: player.finished };
     },
     async rust(bytes) {
       const module = await import("/ygg-animation-rs/web/pkg/ygg_web.js");
@@ -51,13 +52,13 @@ await page.evaluate(async () => {
       };
     },
   };
-  window.time = async (which, url, count) => {
+  window.time = async (which, url, count, passes) => {
     const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer());
     const player = await window.open[which](bytes);
     const at = (i) => player.inPoint + ((player.outPoint - player.inPoint - 1) * i) / (count - 1);
     const middle = (all) => all.sort((a, b) => a - b)[all.length >> 1];
-    const whole = [], script = [], evaluate = [];
-    for (let pass = 0; pass < 4; pass++) {
+    const whole = [], script = [], evaluate = [], plan = [];
+    for (let pass = 0; pass < passes; pass++) {
       const start = performance.now();
       let ours = 0;
       for (let i = 0; i < count; i++) {
@@ -70,23 +71,33 @@ await page.evaluate(async () => {
       if (player.evaluate) {
         const from = performance.now();
         for (let i = 0; i < count; i++) player.evaluate(at(i));
-        evaluate.push((performance.now() - from) / count);
+        const between = performance.now();
+        for (let i = 0; i < count; i++) player.plan(at(i));
+        evaluate.push((between - from) / count);
+        plan.push((performance.now() - between) / count);
       }
     }
     player.close();
-    return { whole: middle(whole), script: middle(script), evaluate: evaluate.length ? middle(evaluate) : undefined };
+    return { whole: middle(whole), script: middle(script), evaluate: evaluate.length ? middle(evaluate) : undefined, plan: evaluate.length ? middle(plan) - middle(evaluate) : undefined };
   };
 });
 
 console.log("ms a frame: until the GPU is done (and how much of it is the player's own code)");
-console.log("file".padEnd(16) + players.map((it) => it.padStart(18)).join("") + (players.includes("rattle") ? "   evaluate" : ""));
+console.log("file".padEnd(16) + players.map((it) => it.padStart(18)).join("") + (players.includes("rattle") ? "   evaluate      plan" : ""));
 for (const file of readdirSync(folder).filter((it) => it.endsWith(".yggab")).sort()) {
   const row = [];
   let evaluate = "";
   for (const which of players) {
-    const it = await page.evaluate((...all) => window.time(...all), which, `/files/${file}`, frames);
+    let it;
+    try {
+      it = await page.evaluate((...all) => window.time(...all), which, `/files/${file}`, frames, passes);
+    } catch (error) {
+      if (which !== "rust" || !error.message.includes("NeedsFeature")) throw error;
+      row.push("can't play it".padStart(18));
+      continue;
+    }
     row.push(`${it.whole.toFixed(1)} (${it.script.toFixed(1)})`.padStart(18));
-    if (it.evaluate !== undefined) evaluate = it.evaluate.toFixed(1).padStart(11);
+    if (it.evaluate !== undefined) evaluate = [it.evaluate, it.plan].map((part) => part.toFixed(1).padStart(10)).join("");
   }
   console.log(file.replace(".yggab", "").padEnd(16) + row.join("") + evaluate);
 }
