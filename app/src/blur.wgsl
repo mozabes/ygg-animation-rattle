@@ -7,7 +7,8 @@ struct Params {
     mode: f32,          // 0 blur, 1 shadow source
     color: vec4<f32>,   // shadow colour, premultiplied
     offset: vec2<f32>,  // shadow offset in pixels
-    pad: vec2<f32>,
+    target_at: vec2<f32>, // where the target is in its texture, which others may share
+    source: vec4<f32>,  // where the source is in `src`, and its size
 };
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var src: texture_2d<f32>;
@@ -21,14 +22,15 @@ fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 }
 
 fn load(p: vec2<i32>) -> vec4<f32> {
-    let size = vec2<i32>(textureDimensions(src));
+    let size = vec2<i32>(params.source.zw);
     if (p.x < 0 || p.y < 0 || p.x >= size.x || p.y >= size.y) { return vec4<f32>(0.0); }
-    return textureLoad(src, p, 0);
+    return textureLoad(src, p + vec2<i32>(params.source.xy), 0);
 }
 
 @fragment
 fn fragment(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let p = vec2<i32>(floor(pos.xy));
+    let own = pos.xy - params.target_at;
+    let p = vec2<i32>(floor(own));
     if (params.mode > 0.5) {
         return params.color * load(p - vec2<i32>(round(params.offset))).a;
     }
@@ -37,17 +39,19 @@ fn fragment(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let scale = -1.0 / (2.0 * params.sigma * params.sigma);
     var sum = load(p);
     var total = 1.0;
-    let size = vec2<i32>(textureDimensions(src));
+    let size = vec2<i32>(params.source.zw);
     // Far from the edges, the sampler mixes two pixels by their weights.
     let near = p - d * (r + 1);
     let far = p + d * (r + 1);
     if (all(near >= vec2<i32>(0)) && all(far < size)) {
+        let at = own + params.source.xy;
+        let all_of_it = vec2<f32>(textureDimensions(src));
         for (var k = 1; k <= r; k += 2) {
             let a = exp(f32(k * k) * scale);
             let b = select(0.0, exp(f32((k + 1) * (k + 1)) * scale), k < r);
             let w = a + b;
             let step = params.dir * (f32(k) + b / w);
-            sum += w * (textureSampleLevel(src, samp, (pos.xy + step) / vec2<f32>(size), 0.0) + textureSampleLevel(src, samp, (pos.xy - step) / vec2<f32>(size), 0.0));
+            sum += w * (textureSampleLevel(src, samp, (at + step) / all_of_it, 0.0) + textureSampleLevel(src, samp, (at - step) / all_of_it, 0.0));
             total += 2.0 * w;
         }
         return sum / total;

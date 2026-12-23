@@ -10,13 +10,15 @@
 //! and what is inside it is drawn only there, with fewer of the low bits to count with.
 //!
 //! A surface is only as large as what is on it, and has a place in the picture. A layer that is
-//! finished waits like a shape does, so that its parent's pass can go on.
+//! finished waits like a shape does, so that its parent's pass can go on. In the end `share.rt` gives the
+//! surfaces their textures, and joins passes that don't need each other.
 
 use std::rc::Rc;
 use crate::affine::Affine;
 use crate::outline::{Corner, NEAR, HEAD, Outline, append};
 use crate::reach::{Area, reach_of};
 use crate::scene::*;
+use crate::share::{Canvas, Place, roomy, share};
 use std::collections::HashMap;
 
 /// Rows of the ramp texture, one for each gradient. The last color stands in past that.
@@ -150,36 +152,34 @@ impl Turns {
     }
 }
 
+/// `on`, `from` and `backdrop` are surfaces, and in a plan that is ready canvases. `place` is the part of the
+/// canvas to draw on.
 pub enum Step {
     Clear { on: usize },
-    Draw { on: usize, clear: bool, runs: (usize, usize) },
+    Draw { on: usize, clear: bool, runs: (usize, usize), place: Place },
     /// `params` is a block, and `backdrop` another surface that the shader reads.
-    Put { put: Put, on: usize, clear: bool, from: usize, backdrop: Option<usize>, params: usize },
+    Put { put: Put, on: usize, clear: bool, from: usize, backdrop: Option<usize>, params: usize, place: Place },
     Copy { from: usize, to: usize },
 }
 
-/// Something of a size to draw on.
+/// Something of a size to draw on, for one frame.
 pub struct Surface {
     pub size: (u32, u32),
     /// It has one sample a pixel and no stencil, so no shapes are drawn on it.
     pub is_flat: bool,
     /// Where it is in the picture now.
     area: Area,
-    taken: bool,
-    /// How many frames ago it was last used.
-    idle: u32,
     /// Whether it still has to be cleared.
     fresh: bool,
 }
-/// Surfaces are kept this many frames without use, since a layer that moves needs other sizes.
+/// Canvases are kept this many frames without use, since a layer that moves needs other sizes.
 const IDLE: u32 = 30;
 
 /// What waits for the pass of one surface.
 #[derive(Default)]
 struct Waits {
     runs: Vec<Run>,
-    /// The surfaces that those runs read.
-    held: Vec<usize>,
+    /// How large the layers in those runs are.
     pixels: usize,
 }
 
@@ -200,7 +200,9 @@ pub struct Plan {
     pub params: Vec<[f32; BLOCK]>,
     /// A place, and where it is in the picture.
     pub corners: Vec<[f32; 4]>,
-    pub surfaces: Vec<Surface>,
+    surfaces: Vec<Surface>,
+    /// The textures that it needs, which stay from frame to frame.
+    pub canvases: Vec<Canvas>,
     /// The ramp texture's rows, 256 pixels each, and how many of them the GPU has.
     pub ramps: Vec<u8>,
     pub ramps_sent: usize,
@@ -229,13 +231,12 @@ impl Plan {
     pub fn new() -> Plan {
         Plan {
             steps: Vec::new(), runs: Vec::new(), vertices: Vec::new(), shapes: Vec::new(), params: Vec::new(), corners: Vec::new(),
-            surfaces: Vec::new(), ramps: Vec::new(), ramps_sent: 0, ramp_of: HashMap::new(), last_ramp: None, whole: (0, 0), area: Area::default(), outline: Outline::new(),
+            surfaces: Vec::new(), canvases: Vec::new(), ramps: Vec::new(), ramps_sent: 0, ramp_of: HashMap::new(), last_ramp: None, whole: (0, 0), area: Area::default(), outline: Outline::new(),
             turns: Turns { waiting: Vec::new(), tiles: Vec::new(), loose: Vec::new() }, waits: Waits::default(), alpha: 1.0, clips: Vec::new(),
         }
     }
 
-    /// Plans a frame, and returns the surface that it ends up on. Surfaces that had no use for a
-    /// while are dropped, so their numbers change here and only here.
+    /// Plans a frame, and returns the canvas that it ends up on.
     pub fn frame(&mut self, scene: &Scene, pictures: &[PictureSize]) -> usize {
         self.outline.start_frame();
         self.steps.clear();
@@ -250,37 +251,25 @@ impl Plan {
             self.last_ramp = None;
             self.ramps_sent = 0;
         }
-        for it in &mut self.surfaces {
-            it.idle += 1;
-            it.taken = false;
-        }
+        self.surfaces.clear();
         self.whole = (scene.width.max(1), scene.height.max(1));
         self.area = Area { x: 0, y: 0, w: self.whole.0, h: self.whole.1 };
         let root = self.take();
         self.nodes(root, &scene.nodes, pictures);
         self.read(root);
-        root
+        share(&mut self.steps, &mut self.runs, &mut self.params, &self.surfaces, &mut self.canvases, root, self.whole)
     }
 
-    /// Whether to keep a surface for the next frame.
-    pub fn keeps(&self, surface: usize) -> bool {
-        self.surfaces[surface].idle < IDLE
+    /// Whether to keep a canvas for the next frame.
+    pub fn keeps(&self, canvas: usize) -> bool {
+        self.canvases[canvas].idle < IDLE
     }
 
     // ─── Surfaces ────────────────────────────────────────────────────────
 
     fn take_of(&mut self, size: (u32, u32), is_flat: bool) -> usize {
-        let found = self.surfaces.iter().position(|it| !it.taken && it.size == size && it.is_flat == is_flat);
-        let i = found.unwrap_or_else(|| {
-            self.surfaces.push(Surface { size, is_flat, area: self.area, taken: false, idle: 0, fresh: false });
-            self.surfaces.len() - 1
-        });
-        let it = &mut self.surfaces[i];
-        it.taken = true;
-        it.idle = 0;
-        it.fresh = true;
-        it.area = self.area;
-        i
+        self.surfaces.push(Surface { size, is_flat, area: self.area, fresh: true });
+        self.surfaces.len() - 1
     }
 
     /// An empty surface for `area`.
@@ -295,19 +284,11 @@ impl Plan {
         }
         let side = |from: f64, to: f64, whole: u32| {
             let need = (to.ceil() - from.floor()) as u32;
-            let mut size = 64;
-            while size < need {
-                // 64, 96, 128, 192, 256, 384...
-                size = if size.is_power_of_two() { size / 2 * 3 } else { size / 3 * 4 };
-            }
+            let size = roomy(need);
             if size > whole && need <= whole { whole } else { size }
         };
         self.area = Area { x: x0.floor() as i32, y: y0.floor() as i32, w: side(x0, x1, self.whole.0), h: side(y0, y1, self.whole.1) };
         true
-    }
-
-    fn give_back(&mut self, surface: usize) {
-        self.surfaces[surface].taken = false;
     }
 
     /// Whether the pass that is about to draw on it should clear it first.
@@ -469,7 +450,6 @@ impl Plan {
                 MatteKind::InvertedLuma => (Put::Inside, 1.0, 1.0),
             };
             self.put(put, own, source, [1.0, luma, inverted]);
-            self.give_back(source);
         }
         self.flush(own);
         own
@@ -482,13 +462,11 @@ impl Plan {
             for mask in masks {
                 let one = self.aside(|it| it.coverage(mask));
                 self.put(if mask.mode == MaskMode::Subtract { Put::Outside } else { Put::Inside }, own, one, numbers_of(mask));
-                self.give_back(one);
             }
             return;
         }
         let all = self.aside(|it| it.all_masks(masks));
         self.put(Put::Inside, own, all, [1.0, 0.0, 0.0]);
-        self.give_back(all);
     }
 
     /// Does something on other surfaces, before what waits for this one.
@@ -510,7 +488,6 @@ impl Plan {
         for mask in masks {
             let one = self.coverage(mask);
             self.put(put_of(mask), all, one, numbers_of(mask));
-            self.give_back(one);
         }
         all
     }
@@ -545,7 +522,6 @@ impl Plan {
                 self.outline.stroke(&kept, &style, m);
                 self.white(edge);
                 self.put(Put::Outside, one, edge, [1.0, 0.0, 0.0]);
-                self.give_back(edge);
             }
             if pad > 0.0 {
                 one = self.filter(one, &Filter::Blur { sx: sigma, sy: sigma });
@@ -695,7 +671,7 @@ impl Plan {
         self.cover(Fill::Erase, self.all(), shape);
     }
 
-    /// Returns the surface that has the result, and gives back the other if it is a new one.
+    /// Returns the surface that has the result.
     fn filter(&mut self, own: usize, filter: &Filter) -> usize {
         let start = |numbers: &[f32]| {
             let mut params = [0.0f32; BLOCK];
@@ -709,7 +685,6 @@ impl Plan {
                     if sigma > SHARP {
                         let next = self.take_of((self.area.w, self.area.h), true);
                         self.pass(Put::Blur, next, own, None, start(&[x, y, sigma]));
-                        self.give_back(own);
                         own = next;
                     }
                 }
@@ -720,7 +695,6 @@ impl Plan {
                 self.pass(Put::Blur, shadow, own, None, start(&[0.0, 0.0, 0.0, 1.0, r * a, g * a, b * a, a, dx, dy]));
                 shadow = self.filter(shadow, &Filter::Blur { sx: sigma, sy: sigma });
                 self.put(Put::Over, shadow, own, [1.0, 0.0, 0.0]);
-                self.give_back(own);
                 shadow
             }
         }
@@ -792,11 +766,8 @@ impl Plan {
         let clear = self.clears(on);
         let from = self.runs.len();
         self.runs.append(&mut self.waits.runs);
-        self.steps.push(Step::Draw { on, clear, runs: (from, self.runs.len()) });
+        self.steps.push(Step::Draw { on, clear, runs: (from, self.runs.len()), place: Place::default() });
         self.waits.pixels = 0;
-        while let Some(it) = self.waits.held.pop() {
-            self.give_back(it);
-        }
     }
 
     /// Makes runs of the shapes that wait.
@@ -964,7 +935,7 @@ impl Plan {
         self.read(from);
         let clear = self.clears(on);
         self.params.push(params);
-        self.steps.push(Step::Put { put, on, clear, from, backdrop, params: self.params.len() - 1 });
+        self.steps.push(Step::Put { put, on, clear, from, backdrop, params: self.params.len() - 1, place: Place::default() });
     }
 
     /// The block that `blit.wgsl` reads. The numbers are the opacity, whether brightness counts as
@@ -994,7 +965,7 @@ impl Plan {
     fn layer(&mut self, on: usize, from: usize, opacity: f32) {
         if self.surfaces[from].fresh {
             // Nothing was drawn on it.
-            return self.give_back(from);
+            return;
         }
         let params = self.blit(self.area, from, [opacity * self.alpha, 0.0, 0.0, 0.0], false);
         self.hold(on, from, false, params);
@@ -1004,10 +975,9 @@ impl Plan {
         self.lay();
         self.params.push(params);
         self.waits.runs.push(Run { what: What::Layer { warps, from, params: self.params.len() - 1 }, depth: self.clips.len() });
-        self.waits.held.push(from);
         let (w, h) = self.surfaces[from].size;
         self.waits.pixels += (w * h) as usize;
-        // Their surfaces can't be used again until then, so it shouldn't be too many. A pass forgets its
+        // Their canvases can't be used again until then, so it shouldn't be too many. A pass forgets its
         // clips, so it has to be outside of those.
         if self.clips.is_empty() && self.waits.pixels > MOST_HELD * (self.whole.0 * self.whole.1) as usize {
             self.flush(on);
@@ -1017,7 +987,7 @@ impl Plan {
     /// Blends a finished layer with what is below it, which is never inside a clip.
     fn blend(&mut self, on: usize, from: usize, opacity: f32, blend: Blend) {
         if self.surfaces[from].fresh {
-            return self.give_back(from);
+            return;
         }
         // The shader needs what is there, and a pass can't read what it draws on.
         self.flush(on);
@@ -1027,8 +997,6 @@ impl Plan {
         self.steps.push(Step::Copy { from: on, to: copy });
         let params = self.blit(self.surfaces[on].area, from, [opacity, 0.0, 0.0, blend as u32 as f32], false);
         self.pass(Put::Blend, on, from, Some(copy), params);
-        self.give_back(copy);
-        self.give_back(from);
     }
 
     fn picture(&mut self, d: &Draw, index: usize, w: f64, h: f64, pictures: &[PictureSize]) {

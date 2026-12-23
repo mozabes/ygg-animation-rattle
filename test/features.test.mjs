@@ -242,6 +242,28 @@ for (const [name, points] of [["one way", square], ["the other way", [...square]
   }
 }
 
+// Small layers that need surfaces of their own, which share textures. Each is another size and has another edge,
+// and what is on one must not show on its neighbours.
+const many = file(Array.from({ length: 24 }, (_, i) => {
+  const [x, y, w, h] = [(i % 6) * 32 - 4, Math.floor(i / 6) * 36 - 4, 22 + (i % 5) * 7, 20 + (i % 7) * 5];
+  const path = { closed: true, points: [[0, 0], [w, 0], [w, h], [0, h]] };
+  return {
+    type: "solid", name: `sheet ${i}`, width: 60, height: 60, color: ["#e8452c", "#ffcc00", "#2c6fe8", "#3ddc84"][i % 4], position: [x, y], rotation: turning,
+    masks: [{ path, mode: "add", feather: [8, 8] }, ...(i % 3 ? [] : [{ path: { closed: true, points: [[4, 4], [w / 2, 4], [w / 2, h / 2], [4, h / 2]] }, mode: "subtract", opacity: 60 }])],
+  };
+}).concat(under));
+test("many soft masks share their passes", async () => {
+  await its.page.evaluate(() => {
+    const begin = GPUCommandEncoder.prototype.beginRenderPass;
+    window.passes = 0;
+    GPUCommandEncoder.prototype.beginRenderPass = function (...all) { window.passes++; return begin.apply(this, all); };
+  });
+  await same([many], [0, 13, 30, 45.5], 0.3);
+  const passes = await its.page.evaluate(() => { window.passes = 0; window.players[0].seek(20); return new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(window.passes)))); });
+  // A mask, two blurs, the layers and the picture, and one to show it. Alone, they would need about a hundred.
+  assert.ok(passes > 0 && passes <= 12, `${passes} passes`);
+});
+
 const picture = (color, w = 40, h = 40) => `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><rect width="${w}" height="${h}" fill="${color}"/><circle cx="${w / 2}" cy="${h / 2}" r="${h / 4}" fill="white"/></svg>`;
 test("pictures are swapped and put back", async () => {
   const it = file([{ type: "image", name: "photo", refId: "photo", position: [60, 40] }, under], { images: [{ id: "photo", uri: "/ygg-animation/none.png", width: 80, height: 60 }] });

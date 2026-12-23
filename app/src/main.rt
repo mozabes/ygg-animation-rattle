@@ -18,6 +18,7 @@ mod properties;
 mod reach;
 mod read;
 mod scene;
+mod share;
 mod space;
 mod space3;
 mod text;

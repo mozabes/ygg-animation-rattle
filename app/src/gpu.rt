@@ -2,6 +2,7 @@
 
 use crate::outline::HEAD;
 use crate::plan::{BLOCK, DEEPEST, FILLS, Fill, PictureSize, Plan, Put, RAMP_ROWS, Run, Step, What};
+use crate::share::{Place, numbers};
 use crate::scene::Scene;
 use std::collections::HashMap;
 use ygg_web::gpu::{
@@ -44,10 +45,17 @@ impl Room {
     }
 }
 
-/// A surface's textures. One that is only copied to has no `samples`.
-struct Canvas {
+/// A canvas's textures. A flat one has no `samples`.
+struct Textures {
     samples: Option<Texture>,
     pixels: Texture,
+}
+
+/// A pass that has begun, and the part of its canvas that it draws on now.
+struct Open {
+    on: usize,
+    pass: Pass,
+    place: Place,
 }
 
 struct Pipelines {
@@ -90,7 +98,7 @@ pub struct Renderer {
     params: Room,
     fill_group: Option<BindGroup>,
     groups: HashMap<Reads, BindGroup>,
-    canvases: Vec<Canvas>,
+    canvases: Vec<Textures>,
     /// One for each size.
     stencils: Vec<Texture>,
     /// Each picture of the file, then halved again and again.
@@ -209,21 +217,21 @@ impl Renderer {
         for i in (0..self.canvases.len()).rev() {
             if !self.plan.keeps(i) {
                 self.canvases.remove(i);
-                self.plan.surfaces.remove(i);
+                self.plan.canvases.remove(i);
             }
         }
-        let surfaces = &self.plan.surfaces;
-        self.stencils.retain(|it| surfaces.iter().any(|surface| surface.size == (it.width, it.height)));
+        let canvases = &self.plan.canvases;
+        self.stencils.retain(|it| canvases.iter().any(|canvas| canvas.size == (it.width, it.height)));
         self.groups.clear();
     }
 
     fn make_surfaces(&mut self) {
-        for i in self.canvases.len()..self.plan.surfaces.len() {
-            let surface = &self.plan.surfaces[i];
-            let (width, height) = surface.size;
-            let samples = if surface.is_flat { None } else { Some(Texture::new(width, height, Format::Rgba8, SAMPLES)) };
-            self.canvases.push(Canvas { samples, pixels: Texture::new(width, height, Format::Rgba8, 1) });
-            if !surface.is_flat && !self.stencils.iter().any(|it| (it.width, it.height) == surface.size) {
+        for i in self.canvases.len()..self.plan.canvases.len() {
+            let canvas = &self.plan.canvases[i];
+            let (width, height) = canvas.size;
+            let samples = if canvas.is_flat { None } else { Some(Texture::new(width, height, Format::Rgba8, SAMPLES)) };
+            self.canvases.push(Textures { samples, pixels: Texture::new(width, height, Format::Rgba8, 1) });
+            if !canvas.is_flat && !self.stencils.iter().any(|it| (it.width, it.height) == canvas.size) {
                 self.stencils.push(Texture::new(width, height, Format::Stencil8, SAMPLES));
             }
         }
@@ -277,25 +285,25 @@ impl Renderer {
 
     // ─── Steps ───────────────────────────────────────────────────────────
 
-    /// Makes `open` a pass on this surface. The one that is open goes on if it is.
-    fn open(&self, commands: &mut Commands, open: &mut Option<(usize, Pass)>, on: usize, clear: bool) {
-        if !clear && open.as_ref().is_some_and(|it| it.0 == on) {
+    /// Makes `open` a pass on this canvas. The one that is open goes on if it is.
+    fn open(&self, commands: &mut Commands, open: &mut Option<Open>, on: usize, clear: bool) {
+        if !clear && open.as_ref().is_some_and(|it| it.on == on) {
             return;
         }
         // One has to end before the next begins.
         *open = None;
         let canvas = &self.canvases[on];
-        let size = self.plan.surfaces[on].size;
+        let size = self.plan.canvases[on].size;
         let stencil = self.stencils.iter().find(|it| (it.width, it.height) == size);
         let clear = if clear { Some(EMPTY) } else { None };
         let pass = commands.pass(match &canvas.samples {
             Some(samples) => Target { color: Some(samples), resolve: Some(&canvas.pixels), clear, stencil },
             None => Target { color: Some(&canvas.pixels), resolve: None, clear, stencil: None },
         });
-        *open = Some((on, pass));
+        *open = Some(Open { on, pass, place: Place { x: 0, y: 0, w: size.0, h: size.1 } });
     }
 
-    fn step(&self, commands: &mut Commands, open: &mut Option<(usize, Pass)>, step: &Step) {
+    fn step(&self, commands: &mut Commands, open: &mut Option<Open>, step: &Step) {
         match *step {
             Step::Clear { on } => return self.open(commands, open, on, true),
             Step::Copy { from, to } => {
@@ -304,13 +312,19 @@ impl Renderer {
             }
             Step::Draw { on, clear, .. } | Step::Put { on, clear, .. } => self.open(commands, open, on, clear),
         }
-        let Some((_, pass)) = open else { return };
+        let Some(Open { pass, place: now, .. }) = open else { return };
+        if let Step::Draw { place, .. } | Step::Put { place, .. } = *step {
+            if place != *now {
+                pass.viewport(place.x, place.y, place.w, place.h);
+                *now = place;
+            }
+        }
         match *step {
             Step::Clear { .. } | Step::Copy { .. } => {}
             Step::Draw { runs: (from, to), .. } => self.runs(pass, &self.plan.runs[from..to]),
             Step::Put { put, on, from, backdrop, params, .. } => {
                 let [flat, full] = &self.pipelines.puts[put as usize];
-                pass.pipeline(if self.plan.surfaces[on].is_flat { flat } else { full });
+                pass.pipeline(if self.plan.canvases[on].is_flat { flat } else { full });
                 pass.bind_at(&self.groups[&Reads { from, backdrop, is_blur: put == Put::Blur, smooth: false }], params as u32 * STRIDE);
                 pass.draw(if put == Put::Blur { 3 } else { 6 }, 1);
             }
@@ -438,5 +452,6 @@ fn show_params(scene: &Scene) -> [f32; BLOCK] {
     let (w, h) = (scene.width.max(1) as f32, scene.height.max(1) as f32);
     out[0] = 1.0;
     out[6..12].copy_from_slice(&[w, h, 0.0, 0.0, w, h]);
+    out[12..16].copy_from_slice(&numbers(Place { x: 0, y: 0, w: scene.width.max(1), h: scene.height.max(1) }));
     out
 }

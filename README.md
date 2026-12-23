@@ -136,7 +136,7 @@ What the proof leaves out:
 | Folder | What it has |
 |---|---|
 | `bytes/` | Reads from the file, with the proof |
-| `app/` | The player: `read`, `eval` (a frame as a scene), `text`, `driven` (values from outside), `plan` (a scene as passes), `gpu` |
+| `app/` | The player: `read`, `eval` (a frame as a scene), `text`, `driven` (values from outside), `plan` (a scene as passes), `share` (fewer passes), `gpu` |
 | `stroke/` | Outlines of strokes: tiny-skia-path in Rattle, under its own license |
 | `lib/` | The package: ygg-animation's API over the wasm. It bundles ygg-animation's own expressions, bindings, element and React component |
 | `web/` | `player.js`, a player without a clock, for the tests and measurements |
@@ -152,6 +152,8 @@ What the proof leaves out:
   is counted in the stencil first. Shapes that don't overlap share a call.
 - **Clips and plain masks** are bits of the stencil, so they need no surface and no pass of their own.
 - **Soft masks, mattes, filters and blend modes** need surfaces. Each is only as large as what is on it.
+- **Small surfaces share textures,** side by side, when they don't need each other. Then one pass draws many
+  masks, and one more blurs them: `portholes` has 34 passes a frame instead of 243.
 - **What stays the same is kept:** layers without keyframes, shapes without keyframes, their outlines and
   their lengths. A frame then only moves the points.
 
@@ -169,16 +171,16 @@ first eight, and the rest are ygg-animation's heavy scenes and real files.
 | jellies | 9.9 (6.8) | 12.3 (6.4) | 26.2 (6.6) |
 | mandala | 14.7 (11.4) | 27.7 (21.5) | 59.5 (21.8) |
 | nebula | 5.0 (1.3) | 10.4 (5.3) | 17.8 (1.5) |
-| portholes | 19.4 (2.8) | 125.2 (15.7) | 18.4 (9.0) |
+| portholes | 9.9 (1.9) | 113.9 (16.1) | 20.3 (8.2) |
 | ribbons | 16.8 (11.9) | 25.7 (17.1) | 17.7 (5.2) |
 | gradient-1000 | 7.8 (4.2) | 37.1 (21.6) | 62.2 (14.9) |
 | morph-1000 | 7.3 (4.0) | 17.4 (7.3) | 23.4 (6.3) |
 | overlap-0400 | 6.1 (2.4) | 9.5 (4.7) | 18.5 (2.7) |
 | swarm-8000 | 18.6 (14.3) | 51.6 (40.3) | 76.5 (35.3) |
-| monster | 7.0 (2.1) | 92.4 (15.7) | 21.1 (2.8) |
+| monster | 8.5 (2.2) | 89.7 (13.8) | 11.3 (2.6) |
 | navidad | 5.1 (0.8) | 65.4 (7.3) | 31.9 (1.4) |
 | ripple | 3.9 (0.9) | 38.8 (7.0) | 8.3 (4.1) |
 | adrock | 3.9 (0.8) | 4.9 (1.1) | 10.5 (0.8) |
 
 In small scenes much of the time is the wait for the GPU, which is about 3 ms here for any player.
-`player.wasm` is 2.8 MB, or 0.8 MB gzipped.
+`player.wasm` is 2.9 MB, or 0.8 MB gzipped.

@@ -1,0 +1,367 @@
+//! Lets passes that don't need each other be one, and gives surfaces their textures.
+//!
+//! The plan gives each layer, mask and blur a surface of its own. Many small ones would then need as many
+//! passes, and starting a pass costs the GPU more than what a small one draws. So the passes get levels: each
+//! is one higher than all that it needs. Small surfaces that begin at the same level share a texture, side by
+//! side, and then one pass draws all of them, each in its own part.
+
+use crate::plan::{BLOCK, Put, Run, Step, Surface, What};
+
+/// The longest side of a texture that surfaces share. All devices have at least four times this.
+const SIDE: u32 = 2048;
+/// The most pixels of surfaces that may begin before the passes so far have to end, in whole pictures.
+/// More of them could share, but they would all take memory at once.
+const MOST_PICTURES: u64 = 16;
+/// With fewer passes than this, there is little to win.
+const FEW: usize = 6;
+
+/// Part of a texture, in pixels.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Place {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// What the GPU has for one surface, or for many that share it. It is kept for the next ones of its size.
+pub struct Canvas {
+    pub size: (u32, u32),
+    /// It has one sample a pixel and no stencil, so no shapes are drawn on it.
+    pub is_flat: bool,
+    taken: bool,
+    /// How many frames ago it was last used.
+    pub idle: u32,
+}
+
+/// Steps next to each other on the same surface, which are one pass.
+struct Pass {
+    on: usize,
+    steps: (usize, usize),
+    /// Its part of `Passes::reads`.
+    reads: (usize, usize),
+    level: u32,
+}
+
+#[derive(Default)]
+struct Passes {
+    all: Vec<Pass>,
+    /// The surfaces that they read.
+    reads: Vec<usize>,
+    /// For each surface, whether it needs a texture of its own.
+    alone: Vec<bool>,
+}
+
+/// Where a surface is: a number in the list of homes, and its part of that.
+#[derive(Clone, Copy)]
+struct Spot {
+    home: usize,
+    place: Place,
+}
+
+/// A texture that is needed, before there is one.
+struct Home {
+    size: (u32, u32),
+    is_flat: bool,
+    is_shared: bool,
+    /// The last pass that needs it, counted in the order that they are drawn in.
+    last: usize,
+    canvas: Option<usize>,
+    cleared: bool,
+}
+
+/// A size for textures that is at least this one. There are few of them, so that they can be used again.
+pub fn roomy(need: u32) -> u32 {
+    let mut size = 64u32;
+    while size < need {
+        // 64, 96, 128, 192, 256, 384...
+        size = if size.is_power_of_two() { size / 2 * 3 } else { size / 3 * 4 };
+    }
+    size
+}
+
+/// Puts the steps in an order with fewer passes. From then on they have the numbers of `canvases` and not
+/// of `surfaces`. Returns where `root` is.
+pub fn share(steps: &mut Vec<Step>, runs: &mut [Run], params: &mut [[f32; BLOCK]], surfaces: &[Surface], canvases: &mut Vec<Canvas>, root: usize, whole: (u32, u32)) -> usize {
+    for it in canvases.iter_mut() {
+        it.idle += 1;
+        it.taken = false;
+    }
+    let mut passes = passes_of(steps, runs, surfaces, whole);
+    passes.alone[root] = true;
+    let shared = if passes.all.len() < FEW { None } else { pack(&passes, surfaces) };
+    let is_shared = shared.is_some();
+    let (mut homes, mut spots) = shared.unwrap_or((Vec::new(), vec![None; surfaces.len()]));
+
+    let mut order: Vec<usize> = (0..passes.all.len()).collect();
+    if is_shared {
+        order.sort_by_key(|&i| {
+            let it = &passes.all[i];
+            (it.level, spots[it.on].map_or(usize::MAX, |spot| spot.home), i)
+        });
+    }
+    // The other surfaces have a texture each, and all are kept until their last pass.
+    for (at, &i) in order.iter().enumerate() {
+        let it = &passes.all[i];
+        for &surface in passes.reads[it.reads.0..it.reads.1].iter().chain([&it.on]) {
+            let Surface { size: (w, h), is_flat, .. } = surfaces[surface];
+            let spot = *spots[surface].get_or_insert_with(|| {
+                homes.push(Home { size: (w, h), is_flat, is_shared: false, last: 0, canvas: None, cleared: false });
+                Spot { home: homes.len() - 1, place: Place { x: 0, y: 0, w, h } }
+            });
+            homes[spot.home].last = at;
+        }
+    }
+    if let Some(spot) = spots[root] {
+        homes[spot.home].last = usize::MAX;
+    }
+
+    let mut old: Vec<Option<Step>> = std::mem::take(steps).into_iter().map(Some).collect();
+    let mut start = 0;
+    while start < order.len() {
+        // Passes at one level on one texture are drawn as one, so what they read stays until all are done.
+        let first = &passes.all[order[start]];
+        let home_of = |it: &Pass| spots[it.on].map(|spot| spot.home);
+        let same = order[start..].iter().take_while(|&&i| passes.all[i].level == first.level && home_of(&passes.all[i]) == home_of(first)).count();
+        let end = start + same.max(1);
+        for &i in &order[start..end] {
+            let it = &passes.all[i];
+            for step in &mut old[it.steps.0..it.steps.1] {
+                if let Some(step) = step.take() {
+                    placed(step, steps, runs, params, &spots, &mut homes, canvases);
+                }
+            }
+        }
+        for (at, &i) in order.iter().enumerate().take(end).skip(start) {
+            let it = &passes.all[i];
+            for &surface in passes.reads[it.reads.0..it.reads.1].iter().chain([&it.on]) {
+                if let Some(home) = spots[surface].map(|spot| &homes[spot.home]) {
+                    if let (true, Some(canvas)) = (home.last <= at, home.canvas) {
+                        canvases[canvas].taken = false;
+                    }
+                }
+            }
+        }
+        start = end;
+    }
+    spots[root].and_then(|spot| homes[spot.home].canvas).unwrap_or(0)
+}
+
+fn passes_of(steps: &[Step], runs: &[Run], surfaces: &[Surface], whole: (u32, u32)) -> Passes {
+    let mut out = Passes { alone: surfaces.iter().map(|it| it.size.0 > SIDE / 2 || it.size.1 > SIDE / 2).collect(), ..Passes::default() };
+    // The levels at which each surface was last drawn on and read. 0 is never.
+    let (mut drawn, mut read) = (vec![0u32; surfaces.len()], vec![0u32; surfaces.len()]);
+    // All passes from here on are above `floor`.
+    let (mut floor, mut highest, mut pixels) = (0u32, 0u32, 0u64);
+    // On a small picture that is little memory, so there it may be two full textures.
+    let most = (MOST_PICTURES * whole.0 as u64 * whole.1 as u64).max(2 * SIDE as u64 * SIDE as u64);
+    let mut at = 0;
+    while at < steps.len() {
+        let (from, on) = (at, on_of(&steps[at]));
+        let reads = out.reads.len();
+        if let Step::Copy { from, to } = steps[at] {
+            // It copies all of a texture.
+            out.alone[from] = true;
+            out.alone[to] = true;
+            out.reads.push(from);
+            at += 1;
+        } else {
+            while at < steps.len() && on_of(&steps[at]) == on && !matches!(steps[at], Step::Copy { .. }) {
+                match steps[at] {
+                    Step::Put { from, backdrop, .. } => {
+                        out.reads.push(from);
+                        out.reads.extend(backdrop);
+                    }
+                    Step::Draw { runs: (first, end), .. } => {
+                        for run in &runs[first..end] {
+                            if let What::Layer { warps, from, .. } = run.what {
+                                // One that is warped is read between its pixels, and so past its edges.
+                                out.alone[from] |= warps;
+                                out.reads.push(from);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                at += 1;
+            }
+        }
+        if drawn[on] == 0 {
+            let (w, h) = surfaces[on].size;
+            pixels += w as u64 * h as u64;
+            if pixels > most {
+                floor = highest;
+                pixels = w as u64 * h as u64;
+            }
+        }
+        let mut level = floor.max(drawn[on]).max(read[on]);
+        for &it in &out.reads[reads..] {
+            level = level.max(drawn[it]);
+        }
+        level += 1;
+        drawn[on] = level;
+        for &it in &out.reads[reads..] {
+            read[it] = read[it].max(level);
+        }
+        highest = highest.max(level);
+        out.all.push(Pass { on, steps: (from, at), reads: (reads, out.reads.len()), level });
+    }
+    out
+}
+
+fn on_of(step: &Step) -> usize {
+    match *step {
+        Step::Clear { on } | Step::Draw { on, .. } | Step::Put { on, .. } => on,
+        Step::Copy { to, .. } => to,
+    }
+}
+
+fn clears_of(step: &Step) -> bool {
+    match *step {
+        Step::Clear { .. } => true,
+        Step::Draw { clear, .. } | Step::Put { clear, .. } => clear,
+        Step::Copy { .. } => false,
+    }
+}
+
+/// Puts small surfaces that begin at the same level on shared textures. Returns nothing if that would hardly
+/// make fewer passes.
+fn pack(passes: &Passes, surfaces: &[Surface]) -> Option<(Vec<Home>, Vec<Option<Spot>>)> {
+    let mut seen = vec![false; surfaces.len()];
+    let mut small = Vec::new();
+    for it in &passes.all {
+        if !std::mem::replace(&mut seen[it.on], true) && !passes.alone[it.on] {
+            small.push((it.level, it.on));
+        }
+    }
+    // In rows, with the highest first.
+    small.sort_by_key(|&(level, i)| {
+        let Surface { size: (w, h), is_flat, .. } = surfaces[i];
+        (level, is_flat, u32::MAX - h, u32::MAX - w, i)
+    });
+
+    let mut homes: Vec<Home> = Vec::new();
+    let mut spots: Vec<Option<Spot>> = vec![None; surfaces.len()];
+    let mut last = None;
+    let (mut x, mut y, mut row) = (0, 0, 0);
+    for &(level, i) in &small {
+        let Surface { size: (w, h), is_flat, .. } = surfaces[i];
+        if x + w > SIDE {
+            (x, y, row) = (0, y + row, 0);
+        }
+        if last != Some((level, is_flat)) || y + h > SIDE {
+            homes.push(Home { size: (0, 0), is_flat, is_shared: true, last: 0, canvas: None, cleared: false });
+            last = Some((level, is_flat));
+            (x, y, row) = (0, 0, 0);
+        }
+        let home = homes.len() - 1;
+        spots[i] = Some(Spot { home, place: Place { x, y, w, h } });
+        x += w;
+        row = row.max(h);
+        let size = &mut homes[home].size;
+        *size = (size.0.max(x), size.1.max(y + h));
+    }
+    // A pass can't read the texture that it draws on.
+    for it in &passes.all {
+        for &from in &passes.reads[it.reads.0..it.reads.1] {
+            if let (Some(a), Some(b)) = (spots[it.on], spots[from]) {
+                if a.home == b.home {
+                    spots[it.on] = None;
+                }
+            }
+        }
+    }
+    let mut members = vec![0usize; homes.len()];
+    for spot in spots.iter().flatten() {
+        members[spot.home] += 1;
+    }
+    for spot in &mut spots {
+        if spot.is_some_and(|it| members[it.home] < 2) {
+            *spot = None;
+        }
+    }
+    for home in &mut homes {
+        home.size = (roomy(home.size.0), roomy(home.size.1));
+    }
+
+    let mut on_shared: Vec<(u32, usize)> = passes.all.iter().filter_map(|it| spots[it.on].map(|spot| (it.level, spot.home))).collect();
+    let before = on_shared.len();
+    on_shared.sort_unstable();
+    on_shared.dedup();
+    if (before - on_shared.len()) * 4 < passes.all.len() { None } else { Some((homes, spots)) }
+}
+
+/// The texture for a surface, which is taken from here on if it wasn't yet.
+fn canvas_of(home: &mut Home, canvases: &mut Vec<Canvas>) -> usize {
+    if let Some(it) = home.canvas {
+        return it;
+    }
+    let (size, is_flat) = (home.size, home.is_flat);
+    let found = canvases.iter().position(|it| !it.taken && it.size == size && it.is_flat == is_flat);
+    let i = found.unwrap_or_else(|| {
+        canvases.push(Canvas { size, is_flat, taken: false, idle: 0 });
+        canvases.len() - 1
+    });
+    canvases[i].taken = true;
+    canvases[i].idle = 0;
+    home.canvas = Some(i);
+    i
+}
+
+/// Adds a step with its textures, and tells the shaders which parts of them it is about.
+fn placed(step: Step, steps: &mut Vec<Step>, runs: &mut [Run], params: &mut [[f32; BLOCK]], spots: &[Option<Spot>], homes: &mut [Home], canvases: &mut Vec<Canvas>) {
+    // Only the first step on a shared texture clears it, and that clears it for all.
+    let mut is_cleared = false;
+    if let (true, Some(spot)) = (clears_of(&step), spots[on_of(&step)]) {
+        let home = &mut homes[spot.home];
+        is_cleared = home.is_shared && std::mem::replace(&mut home.cleared, true);
+    }
+    if is_cleared && matches!(step, Step::Clear { .. }) {
+        return;
+    }
+    // All that a step names has a spot.
+    let mut find = |surface: usize| match spots[surface] {
+        Some(spot) => (canvas_of(&mut homes[spot.home], canvases), spot.place),
+        None => (0, Place::default()),
+    };
+    let clears = !is_cleared;
+    let step = match step {
+        Step::Copy { from, to } => Step::Copy { from: find(from).0, to: find(to).0 },
+        Step::Clear { on } => Step::Clear { on: find(on).0 },
+        Step::Draw { on, clear, runs: (first, end), .. } => {
+            let (canvas, place) = find(on);
+            for run in &mut runs[first..end] {
+                if let What::Layer { warps, from, params: block } = &mut run.what {
+                    let (source, part) = find(*from);
+                    *from = source;
+                    if !*warps {
+                        blit_between(&mut params[*block], place, part);
+                    }
+                }
+            }
+            Step::Draw { on: canvas, clear: clear && clears, runs: (first, end), place }
+        }
+        Step::Put { put, on, clear, from, backdrop, params: block, .. } => {
+            let ((canvas, place), (source, part)) = (find(on), find(from));
+            if put == Put::Blur {
+                params[block][10..12].copy_from_slice(&[place.x as f32, place.y as f32]);
+                params[block][12..16].copy_from_slice(&numbers(part));
+            } else {
+                blit_between(&mut params[block], place, part);
+            }
+            Step::Put { put, on: canvas, clear: clear && clears, from: source, backdrop: backdrop.map(|it| find(it).0), params: block, place }
+        }
+    };
+    steps.push(step);
+}
+
+/// `offset` in `blit.wgsl` goes from the target's pixels to the source's, and `source` is the part to read.
+fn blit_between(block: &mut [f32; BLOCK], on: Place, from: Place) {
+    block[4] -= on.x as f32;
+    block[5] -= on.y as f32;
+    block[12..16].copy_from_slice(&numbers(from));
+}
+
+pub fn numbers(it: Place) -> [f32; 4] {
+    [it.x as f32, it.y as f32, it.w as f32, it.h as f32]
+}

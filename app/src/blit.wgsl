@@ -7,9 +7,10 @@ struct Params {
     luma: f32,      // 0 none, 1 luminance
     invert: f32,    // 1 inverts the result
     mode: f32,      // blend mode index (`blend`)
-    offset: vec2<f32>, // read src this many pixels right of and below the target pixel
+    offset: vec2<f32>, // from the target's pixel to the source's, inside `source`
     size: vec2<f32>,   // the target's
     part: vec4<f32>,   // the edges of what is drawn: left, top, right, bottom
+    source: vec4<f32>, // where the source is in `src`, which others may share, and its size
 };
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var samp: sampler;
@@ -30,9 +31,9 @@ fn vertex(@builtin(vertex_index) i: u32) -> VsOut {
 }
 
 fn fetch(in: VsOut) -> vec4<f32> {
-    let uv = (in.pos.xy + params.offset) / vec2<f32>(textureDimensions(src));
-    var c = textureSampleLevel(src, samp, uv, 0.0);
-    if (any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) { c = vec4<f32>(0.0); }
+    let p = in.pos.xy + params.offset;
+    var c = textureSampleLevel(src, samp, (p + params.source.xy) / vec2<f32>(textureDimensions(src)), 0.0);
+    if (any(p < vec2<f32>(0.0)) || any(p >= params.source.zw)) { c = vec4<f32>(0.0); }
     if (params.luma > 0.5) {
         var rgb = vec3<f32>(0.0);
         if (c.a > 0.0) { rgb = c.rgb / c.a; }
