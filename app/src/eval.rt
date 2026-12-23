@@ -394,7 +394,7 @@ impl<'a> Eval<'a> {
         let masks = drawn_masks(layer);
         let has_masks = !masks.is_empty();
         let has_matte = layer.matte_type != MatteType::None;
-        let filters = device_filters(layer, world, frame);
+        let filters = if layer.filters.is_some() { device_filters(layer, world, frame) } else { Vec::new() };
         let filtered = !filters.is_empty();
         let op = blend_of(layer.blend_mode);
         let still = if is_shape_layer(layer) { self.still(comp, layer) } else { None };
@@ -687,6 +687,8 @@ fn scene_mask(mask: &MaskT, world: Affine, frame: f64) -> sc::Mask {
 
 struct Elem {
     paths: Rc<ShapePaths>,
+    /// Whether they are the same in every frame.
+    still: bool,
     /// Layer-space matrix of the shape's group.
     matrix: Affine,
 }
@@ -788,7 +790,8 @@ fn walk<'a>(source: &[Item<'a>], matrix: Affine, opacity: f64, st: &mut ShapeSta
                 own_styles.push(st.styles.len() - 1);
             }
             ShapeItemT::RectShape(_) | ShapeItemT::EllipseShape(_) | ShapeItemT::PathShape(_) | ShapeItemT::PolystarShape(_) => {
-                let elem: ElemRef = Rc::new(RefCell::new(Elem { paths: geometry_once(shape, st.frame), matrix }));
+                let (paths, still) = geometry_once(shape, st.frame);
+                let elem: ElemRef = Rc::new(RefCell::new(Elem { paths, still, matrix }));
                 for s in st.styles.iter_mut().filter(|s| !s.closed) {
                     s.elements.push(elem.clone());
                 }
@@ -818,14 +821,17 @@ fn walk<'a>(source: &[Item<'a>], matrix: Affine, opacity: f64, st: &mut ShapeSta
 }
 
 /// A shape without keyframes is the same one each time, which the renderer knows by its address.
-fn geometry_once(s: &ShapeT, frame: f64) -> Rc<ShapePaths> {
+fn geometry_once(s: &ShapeT, frame: f64) -> (Rc<ShapePaths>, bool) {
     let place = s as *const ShapeT;
     if let Some(known) = GEOMETRY.with(|it| it.borrow().get(place).cloned()) {
-        return known.unwrap_or_else(|| Rc::new(geometry(s, frame)));
+        return match known {
+            Some(it) => (it, true),
+            None => (Rc::new(geometry(s, frame)), false),
+        };
     }
     let (made, is_still) = is_still(|| Rc::new(geometry(s, frame)));
     GEOMETRY.with(|it| it.borrow_mut().insert(place, if is_still { Some(made.clone()) } else { None }));
-    made
+    (made, is_still)
 }
 
 fn geometry(s: &ShapeT, frame: f64) -> ShapePaths {
@@ -863,7 +869,7 @@ fn geometry(s: &ShapeT, frame: f64) -> ShapePaths {
 fn apply_modifier(m: &Modifier<'_>, frame: f64) {
     match &m.shape.item {
         ShapeItemT::TrimShape(t) => {
-            let inputs: Vec<ShapePaths> = m.shapes.iter().map(|e| (*e.borrow().paths).clone()).collect();
+            let inputs: Vec<Measured> = m.shapes.iter().map(|e| measure_once(&e.borrow())).collect();
             let trimmed = trim_shapes(
                 &inputs,
                 resolve_scalar(&t.start, frame, 0.0),
@@ -872,7 +878,8 @@ fn apply_modifier(m: &Modifier<'_>, frame: f64) {
                 t.mode == TrimMode::Individually,
             );
             for (e, paths) in m.shapes.iter().zip(trimmed) {
-                e.borrow_mut().paths = Rc::new(paths);
+                let mut e = e.borrow_mut();
+                (e.paths, e.still) = (paths, false);
             }
         }
         ShapeItemT::RoundedCornersShape(r) => {
@@ -912,7 +919,7 @@ fn apply_modifier(m: &Modifier<'_>, frame: f64) {
             if angle != 0.0 {
                 for e in &m.shapes {
                     let mut e = e.borrow_mut();
-                    e.paths = Rc::new(twist(&e.paths, angle, centre));
+                    (e.paths, e.still) = (Rc::new(twist(&e.paths, angle, centre)), false);
                 }
             }
         }
@@ -921,10 +928,24 @@ fn apply_modifier(m: &Modifier<'_>, frame: f64) {
     }
 }
 
+/// The lengths of a shape's curves, which are only worked out once if it stays the same.
+fn measure_once(of: &Elem) -> Measured {
+    if !of.still {
+        return measure(&of.paths);
+    }
+    let place = Rc::as_ptr(&of.paths);
+    if let Some(known) = LENGTHS.with(|it| it.borrow().get(place).cloned()) {
+        return known;
+    }
+    let made = measure(&of.paths);
+    LENGTHS.with(|it| it.borrow_mut().insert(place, made.clone()));
+    made
+}
+
 fn change_each(m: &Modifier<'_>, change: impl Fn(&Contour) -> Contour) {
     for e in &m.shapes {
         let mut e = e.borrow_mut();
-        e.paths = Rc::new(e.paths.iter().map(|p| change(p)).collect());
+        (e.paths, e.still) = (Rc::new(e.paths.iter().map(|p| change(p)).collect()), false);
     }
 }
 
@@ -941,9 +962,11 @@ fn merge_paths(shapes: &[ElemRef], item: &MergePathsShapeT) {
     let mut operands = vec![Rc::unwrap_or_clone(std::mem::take(&mut base.borrow_mut().paths))];
     for e in others.iter().rev() {
         let mut e = e.borrow_mut();
+        e.still = false;
         let to_base = inverse.mul(&e.matrix);
         operands.push(std::mem::take(&mut e.paths).iter().map(|p| transform_path(p, &to_base)).collect());
     }
+    base.borrow_mut().still = false;
     base.borrow_mut().paths = Rc::new(match item.mode {
         MergeMode::Merge => operands.into_iter().flatten().collect(),
         MergeMode::Subtract => combine_once(item, operands, BooleanOp::Subtract),
@@ -966,6 +989,7 @@ thread_local! {
     static MERGES: RefCell<HashMap<usize, Merged>> = RefCell::new(HashMap::new());
     /// For the layers and shapes that were seen, what is the same in every frame, or `None`.
     static STILL: RefCell<Kept<Option<Rc<Still>>>> = const { RefCell::new(Kept::new()) };
+    static LENGTHS: RefCell<Kept<Measured>> = const { RefCell::new(Kept::new()) };
     static GEOMETRY: RefCell<Kept<Option<Rc<ShapePaths>>>> = const { RefCell::new(Kept::new()) };
 }
 
@@ -989,6 +1013,7 @@ pub fn forget() {
     MERGES.with(|it| it.borrow_mut().clear());
     STILL.with(|it| it.borrow_mut().clear());
     GEOMETRY.with(|it| it.borrow_mut().clear());
+    LENGTHS.with(|it| it.borrow_mut().clear());
 }
 
 // ─── Repeaters ───────────────────────────────────────────────────────────

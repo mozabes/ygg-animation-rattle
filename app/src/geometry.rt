@@ -3,6 +3,7 @@
 //! point for point; paths use absolute tangent points like lottie-web's internal model.
 
 use std::f64::consts::PI;
+use std::rc::Rc;
 use crate::affine::Affine;
 use crate::scene::Contour;
 
@@ -341,16 +342,18 @@ pub fn trim_window(start_pct: f64, end_pct: f64, offset_deg: f64) -> (f64, f64) 
     (s, e)
 }
 
-struct Measured<'a> {
-    paths: &'a [Contour],
-    data: Vec<Lengths>,
+/// A shape and the lengths of its curves.
+#[derive(Clone)]
+pub struct Measured {
+    paths: Rc<ShapePaths>,
+    data: Rc<Vec<Lengths>>,
     total: f64,
 }
 
-fn measure(paths: &[Contour]) -> Measured<'_> {
+pub fn measure(paths: &Rc<ShapePaths>) -> Measured {
     let data: Vec<Lengths> = paths.iter().map(contour_lengths).collect();
     let total = data.iter().map(|d| d.total).sum();
-    Measured { paths, data, total }
+    Measured { paths: paths.clone(), data: Rc::new(data), total }
 }
 
 /// Which part of one shape the window covers, when shapes are trimmed one after another.
@@ -378,15 +381,18 @@ fn shape_edges(s: f64, e: f64, shape_length: f64, before: f64, total: f64) -> Ve
     }
 }
 
-fn uncached_total(p: &Contour) -> f64 {
-    (0..segment_count(p)).map(|k| cubic_length(&segment_of(p, k))).sum()
+/// Whether a contour has any length. It is at least as long as the way between two of its points.
+fn has_length(p: &Contour) -> bool {
+    const LEAST: f64 = 1e-9;
+    let far = |q: &Pt| (q[0] - p.v[0][0]).abs() > LEAST || (q[1] - p.v[0][1]).abs() > LEAST;
+    p.v.iter().any(far) || (0..segment_count(p)).map(|k| cubic_length(&segment_of(p, k))).sum::<f64>() > LEAST
 }
 
 /// Cut the contours of one shape to the length window `[from, to]` (absolute lengths along the
 /// shape, contours in order). Pieces from different contours stay separate contours. If
 /// `continue_from` is given, the first piece is appended to it (a window wrapping past the end of a
 /// closed shape continues seamlessly into its start).
-fn cut_shape(m: &Measured<'_>, from: f64, to: f64, continue_from: Option<Contour>) -> Vec<Contour> {
+fn cut_shape(m: &Measured, from: f64, to: f64, continue_from: Option<Contour>) -> Vec<Contour> {
     let mut out: Vec<Contour> = Vec::new();
     // Index into `out` of the piece being extended, if any.
     let mut cur: Option<usize> = None;
@@ -462,7 +468,7 @@ fn cut_shape(m: &Measured<'_>, from: f64, to: f64, continue_from: Option<Contour
     let keep_first = had_continue;
     out.into_iter()
         .enumerate()
-        .filter(|(i, q)| (keep_first && *i == 0) || (q.v.len() > 1 && uncached_total(q) > 1e-9))
+        .filter(|(i, q)| (keep_first && *i == 0) || (q.v.len() > 1 && has_length(q)))
         .map(|(_, q)| q)
         .collect()
 }
@@ -470,17 +476,16 @@ fn cut_shape(m: &Measured<'_>, from: f64, to: f64, continue_from: Option<Contour
 /// Trim a group of shapes (lottie-web `TrimModifier` semantics). `shapes` must be in lottie-web's
 /// order (the order a bottom-up traversal meets them); in "individually" mode the window runs
 /// through them from the last entry to the first.
-pub fn trim_shapes(shapes: &[ShapePaths], start_pct: f64, end_pct: f64, offset_deg: f64, individually: bool) -> Vec<ShapePaths> {
+pub fn trim_shapes(measured: &[Measured], start_pct: f64, end_pct: f64, offset_deg: f64, individually: bool) -> Vec<Rc<ShapePaths>> {
     let (s, e) = trim_window(start_pct, end_pct, offset_deg);
     if e == s {
-        return shapes.iter().map(|_| Vec::new()).collect();
+        return measured.iter().map(|_| Rc::new(Vec::new())).collect();
     }
     if (s == 0.0 && e == 1.0) || (s == 1.0 && e == 0.0) {
-        return shapes.to_vec();
+        return measured.iter().map(|it| it.paths.clone()).collect();
     }
-    let measured: Vec<Measured<'_>> = shapes.iter().map(|p| measure(p)).collect();
     let total: f64 = measured.iter().map(|m| m.total).sum();
-    let mut result: Vec<ShapePaths> = shapes.iter().map(|_| Vec::new()).collect();
+    let mut result: Vec<Rc<ShapePaths>> = measured.iter().map(|_| Rc::new(Vec::new())).collect();
     let mut before = 0.0;
     for idx in (0..measured.len()).rev() {
         let m = &measured[idx];
@@ -517,7 +522,7 @@ pub fn trim_shapes(shapes: &[ShapePaths], start_pct: f64, end_pct: f64, offset_d
             }
             out.append(&mut pieces);
         }
-        result[idx] = out;
+        result[idx] = Rc::new(out);
     }
     result
 }

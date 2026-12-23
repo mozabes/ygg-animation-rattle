@@ -4,7 +4,7 @@
 use std::f64::consts::PI;
 use crate::geometry::{KAPPA, Pt, js_round};
 use crate::scene::{Contour, Join};
-use crate::trig::sin_cos;
+use crate::trig::{atan2, sin_cos};
 
 fn empty(closed: bool) -> Contour {
     Contour { closed, ..Default::default() }
@@ -252,7 +252,7 @@ pub fn zig_zag(p: &Contour, size: f64, ridges: f64, smooth: bool) -> Contour {
         let next = p.v[(index + 1) % n];
         let (dx, dy) = (next[0] - previous[0], next[1] - previous[1]);
         let (s, c) = sin_cos(-PI * 0.5);
-        (v, -(s * dx + c * dy).atan2(c * dx - s * dy), handle(v, next), handle(v, previous))
+        (v, -atan2(s * dx + c * dy, c * dx - s * dy), handle(v, next), handle(v, previous))
     };
     let mut direction = -1.0;
     let (v, angle, o, i) = corner(0);
@@ -264,7 +264,7 @@ pub fn zig_zag(p: &Contour, size: f64, ridges: f64, smooth: bool) -> Contour {
         for r in 0..frequency as usize {
             let t = (r as f64 + 1.0) / (frequency + 1.0);
             let d = derivative(&s, t);
-            point(at(&s, t), d[0].atan2(d[1]), direction, length, length);
+            point(at(&s, t), atan2(d[0], d[1]), direction, length, length);
             direction = -direction;
         }
         let (v, angle, o, i) = corner(k + 1);
@@ -276,7 +276,7 @@ pub fn zig_zag(p: &Contour, size: f64, ridges: f64, smooth: bool) -> Contour {
 // ─── Offset path ─────────────────────────────────────────────────────────
 
 fn offset_line(a: Pt, b: Pt, amount: f64) -> (Pt, Pt) {
-    let angle = (b[0] - a[0]).atan2(b[1] - a[1]);
+    let angle = atan2(b[0] - a[0], b[1] - a[1]);
     (polar(a, angle, amount), polar(b, angle, amount))
 }
 
@@ -326,8 +326,8 @@ fn join_pieces(out: &mut Contour, a: &Seg, b: &Seg, join: Join, miter_limit: f64
     if join == Join::Round {
         let da = derivative(a, 1.0);
         let db = derivative(b, 0.0);
-        let angle_out = -da[1].atan2(da[0]);
-        let angle_in = -db[1].atan2(db[0]) + PI;
+        let angle_out = -atan2(da[1], da[0]);
+        let angle_in = -atan2(db[1], db[0]) + PI;
         let across = angle_out + PI / 2.0;
         let radius = match line_intersection(p0, polar(p0, across, 100.0), p1, polar(p1, across, 100.0)) {
             Some(centre) => distance(centre, p0),
@@ -413,17 +413,21 @@ pub fn twist(paths: &[Contour], degrees: f64, centre: Pt) -> Vec<Contour> {
         if count == 0 {
             return p.clone();
         }
-        let mut out = empty(p.closed);
+        let size = count * TWIST_STEPS + 1;
+        let mut out = Contour { v: vec![[0.0; 2]; size], o: vec![[0.0; 2]; size], i: vec![[0.0; 2]; size], closed: p.closed };
         let start = turn(p.v[0]);
-        push(&mut out, start, start, start);
+        (out.v[0], out.o[0], out.i[0]) = (start, start, start);
+        let mut at = 0;
         for k in 0..count {
             let next = (k + 1) % n;
             let mut rest: Seg = [p.v[k], p.o[k], p.i[next], p.v[next]];
             for step in 0..TWIST_STEPS {
                 let (piece, after) = if step == TWIST_STEPS - 1 { (rest, rest) } else { split(&rest, 1.0 / (TWIST_STEPS - step) as f64) };
                 rest = after;
-                leave_by(&mut out, turn(piece[1]));
-                push(&mut out, turn(piece[3]), turn(piece[3]), turn(piece[2]));
+                out.o[at] = turn(piece[1]);
+                at += 1;
+                let end = turn(piece[3]);
+                (out.v[at], out.o[at], out.i[at]) = (end, end, turn(piece[2]));
             }
         }
         if p.closed {

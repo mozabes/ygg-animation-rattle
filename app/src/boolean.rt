@@ -4,9 +4,9 @@
 //! is on either side. Pieces with "inside" on exactly one side are the outline of the result.
 //! Coordinates are snapped to a fine grid so that points that should coincide do.
 
-use std::collections::HashMap;
 use crate::geometry::{Pt, js_round};
 use crate::scene::Contour;
+use crate::trig::atan2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BooleanOp {
@@ -180,29 +180,63 @@ fn split_all(mut edges: Vec<Edge>) -> Vec<Edge> {
 struct Piece {
     a: Pt,
     b: Pt,
-    /// Net times each operand runs along it from a to b.
-    count: Vec<i32>,
 }
 
+/// The pieces, and for each of them the net times that each operand runs along it from a to b.
+struct Pieces {
+    all: Vec<Piece>,
+    counts: Vec<i32>,
+    operands: usize,
+}
+
+/// Mixes the bits of a point, for the tables below.
+fn mix(p: Pt, seed: u32) -> u32 {
+    let [x, y] = key(p);
+    let one = (seed ^ (x >> 32) as u32).wrapping_mul(0x9e37_79b1) ^ (y >> 32) as u32;
+    let two = one.rotate_left(13).wrapping_mul(0x85eb_ca6b) ^ (x as u32).rotate_left(7) ^ y as u32;
+    let three = two.wrapping_mul(0xc2b2_ae35);
+    three ^ (three >> 15)
+}
+const FREE: u32 = u32::MAX;
+
 /// One piece per distinct segment, however many rings run along it.
-fn merge_pieces(edges: &[Edge], operands: usize) -> Vec<Piece> {
-    let mut pieces: Vec<Piece> = Vec::new();
-    let mut known: HashMap<(Key, Key), usize> = HashMap::new();
+fn merge_pieces(edges: &[Edge], operands: usize) -> Pieces {
+    let mut pieces: Vec<Piece> = Vec::with_capacity(edges.len());
+    let mut counts: Vec<i32> = Vec::with_capacity(edges.len() * operands);
+    // At most half full, with the place of a piece in each.
+    let mut table = vec![FREE; (edges.len() * 2).next_power_of_two()];
+    let most = table.len() - 1;
     for e in edges {
         let forward = e.a[0] < e.b[0] || (e.a[0] == e.b[0] && e.a[1] < e.b[1]);
         let (a, b) = if forward { (e.a, e.b) } else { (e.b, e.a) };
-        let id = (key(a), key(b));
-        let at = match known.get(&id) {
-            Some(at) => *at,
-            None => {
-                known.insert(id, pieces.len());
-                pieces.push(Piece { a, b, count: vec![0; operands] });
-                pieces.len() - 1
+        let mut i = mix(b, mix(a, 0)) as usize & most;
+        while table[i] != FREE {
+            let it = &pieces[table[i] as usize];
+            if it.a == a && it.b == b {
+                break;
             }
-        };
-        pieces[at].count[e.operand] += if forward { 1 } else { -1 };
+            i = (i + 1) & most;
+        }
+        if table[i] == FREE {
+            table[i] = pieces.len() as u32;
+            pieces.push(Piece { a, b });
+            counts.resize(counts.len() + operands, 0);
+        }
+        counts[table[i] as usize * operands + e.operand] += if forward { 1 } else { -1 };
     }
-    pieces.into_iter().filter(|p| p.count.iter().any(|c| *c != 0)).collect()
+    // Without the ones that cancel out.
+    let mut kept = 0;
+    for i in 0..pieces.len() {
+        let own = i * operands..(i + 1) * operands;
+        if counts[own.clone()].iter().any(|c| *c != 0) {
+            pieces.swap(kept, i);
+            counts.copy_within(own, kept * operands);
+            kept += 1;
+        }
+    }
+    pieces.truncate(kept);
+    counts.truncate(kept * operands);
+    Pieces { all: pieces, counts, operands }
 }
 
 // ─── Result ──────────────────────────────────────────────────────────────
@@ -217,23 +251,82 @@ fn is_inside(winding: &[i32], op: BooleanOp) -> bool {
     }
 }
 
+/// The pieces by where they are along one axis, so that a line across it only meets a few.
+struct Bands {
+    axis: usize,
+    low: f64,
+    scale: f64,
+    /// Where each band starts in `pieces`.
+    starts: Vec<usize>,
+    pieces: Vec<u32>,
+}
+
+impl Bands {
+    fn new(pieces: &[Piece], axis: usize) -> Bands {
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        for it in pieces {
+            low = low.min(it.a[axis]).min(it.b[axis]);
+            high = high.max(it.a[axis]).max(it.b[axis]);
+        }
+        let count = (pieces.len() / 4).clamp(1, 1024);
+        let scale = if high > low { count as f64 / (high - low) } else { 0.0 };
+        let mut own = Bands { axis, low, scale, starts: vec![0; count + 2], pieces: Vec::new() };
+        // How many each band has, then where the next piece of each goes.
+        for it in pieces {
+            for band in own.reach(it) {
+                own.starts[band + 2] += 1;
+            }
+        }
+        for i in 2..own.starts.len() {
+            own.starts[i] += own.starts[i - 1];
+        }
+        own.pieces = vec![0; own.starts[count + 1]];
+        for (i, it) in pieces.iter().enumerate() {
+            for band in own.reach(it) {
+                own.pieces[own.starts[band + 1]] = i as u32;
+                own.starts[band + 1] += 1;
+            }
+        }
+        own
+    }
+
+    fn band(&self, at: f64) -> usize {
+        (((at - self.low) * self.scale) as usize).min(self.starts.len() - 3)
+    }
+
+    fn reach(&self, it: &Piece) -> std::ops::RangeInclusive<usize> {
+        let (a, b) = (self.band(it.a[self.axis]), self.band(it.b[self.axis]));
+        a.min(b)..=a.max(b)
+    }
+
+    fn at(&self, at: f64) -> &[u32] {
+        let band = self.band(at);
+        &self.pieces[self.starts[band]..self.starts[band + 1]]
+    }
+}
+
 /// The outline pieces of the result, each directed with the inside on the same hand.
-fn outline(pieces: &[Piece], op: BooleanOp) -> Vec<(Pt, Pt)> {
+fn outline(Pieces { all, counts, operands }: &Pieces, op: BooleanOp) -> Vec<(Pt, Pt)> {
     let mut out = Vec::new();
-    for (own_place, piece) in pieces.iter().enumerate() {
+    if all.is_empty() {
+        return out;
+    }
+    let bands = [Bands::new(all, 0), Bands::new(all, 1)];
+    let count_of = |i: usize| &counts[i * operands..(i + 1) * operands];
+    let mut winding = vec![0i32; *operands];
+    for (own_place, piece) in all.iter().enumerate() {
         let (mx, my) = ((piece.a[0] + piece.b[0]) / 2.0, (piece.a[1] + piece.b[1]) / 2.0);
         let (dx, dy) = (piece.b[0] - piece.a[0], piece.b[1] - piece.a[1]);
         // Cast a ray from the middle of the piece along the axis it is least parallel to.
         let along_x = dy.abs() >= dx.abs();
         let (u, v) = if along_x { (0, 1) } else { (1, 0) };
         let (mu, mv) = if along_x { (mx, my) } else { (my, mx) };
-        let mut winding = vec![0i32; piece.count.len()];
-        for (i, other) in pieces.iter().enumerate() {
-            if i == own_place {
-                continue;
-            }
+        winding.fill(0);
+        for &i in bands[v].at(mv) {
+            let i = i as usize;
+            let other = &all[i];
             let (v1, v2) = (other.a[v], other.b[v]);
-            if (v1 <= mv) == (v2 <= mv) {
+            if (v1 <= mv) == (v2 <= mv) || i == own_place {
                 continue;
             }
             let (u1, u2) = (other.a[u], other.b[u]);
@@ -242,14 +335,14 @@ fn outline(pieces: &[Piece], op: BooleanOp) -> Vec<(Pt, Pt)> {
             }
             // Swapping the axes mirrors the plane, which flips the sense of a crossing.
             let sense = if (v2 > v1) == along_x { 1 } else { -1 };
-            for (w, c) in winding.iter_mut().zip(&other.count) {
+            for (w, c) in winding.iter_mut().zip(count_of(i)) {
                 *w += c * sense;
             }
         }
         let own = if along_x { sign(dy) } else { -sign(dx) };
         // The side the ray went, and the other.
         let beyond = is_inside(&winding, op);
-        for (w, c) in winding.iter_mut().zip(&piece.count) {
+        for (w, c) in winding.iter_mut().zip(count_of(own_place)) {
             *w += c * own;
         }
         let behind = is_inside(&winding, op);
@@ -276,9 +369,16 @@ fn sign(v: f64) -> i32 {
 
 /// Join directed pieces into rings, turning as tightly as possible where several meet.
 fn rings(edges: &[(Pt, Pt)]) -> Vec<Vec<Pt>> {
-    let mut from: HashMap<Key, Vec<usize>> = HashMap::new();
-    for (i, (a, _)) in edges.iter().enumerate() {
-        from.entry(key(*a)).or_default().push(i);
+    if edges.is_empty() {
+        return Vec::new();
+    }
+    // The first edge with each mix of bits, and after each edge the next one, in order.
+    let mut heads = vec![FREE; edges.len().next_power_of_two()];
+    let most = heads.len() - 1;
+    let mut after = vec![FREE; edges.len()];
+    for (i, (a, _)) in edges.iter().enumerate().rev() {
+        let head = &mut heads[mix(*a, 0) as usize & most];
+        after[i] = std::mem::replace(head, i as u32);
     }
     let mut used = vec![false; edges.len()];
     let mut out = Vec::new();
@@ -297,17 +397,27 @@ fn rings(edges: &[(Pt, Pt)]) -> Vec<Vec<Pt>> {
             ring.push(a);
             let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
             at = None;
-            let mut best_turn = f64::NEG_INFINITY;
-            for &i in from.get(&key(b)).map(|it| it.as_slice()).unwrap_or(&[]) {
-                if used[i] && i != start {
+            // Only needed where there is a choice.
+            let turn_to = |i: usize| {
+                let (ex, ey) = (edges[i].1[0] - b[0], edges[i].1[1] - b[1]);
+                atan2(dx * ey - dy * ex, dx * ex + dy * ey)
+            };
+            let mut best_turn = None;
+            let mut next = heads[mix(b, 0) as usize & most];
+            while next != FREE {
+                let i = next as usize;
+                next = after[i];
+                if edges[i].0 != b || used[i] && i != start {
                     continue;
                 }
-                let (ex, ey) = (edges[i].1[0] - b[0], edges[i].1[1] - b[1]);
-                let turn = (dx * ey - dy * ex).atan2(dx * ex + dy * ey);
-                if turn > best_turn {
-                    best_turn = turn;
-                    at = Some(i);
+                if let Some(best) = at {
+                    let (own, best) = (turn_to(i), best_turn.unwrap_or_else(|| turn_to(best)));
+                    best_turn = Some(own.max(best));
+                    if own <= best {
+                        continue;
+                    }
                 }
+                at = Some(i);
             }
         }
         // Drop points in the middle of straight runs (left over from the cutting).
