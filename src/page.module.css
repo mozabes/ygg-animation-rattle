@@ -45,7 +45,8 @@
 .figure figcaption {
   display: flex;
   justify-content: space-between;
-  align-items: baseline;
+  align-items: center;
+  gap: var(--ygg-spacing-large);
 }
 
 /* Many of the animations have no background of their own, and dark shapes. */

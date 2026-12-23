@@ -1,4 +1,4 @@
-// One animation in the Rattle player and in the TypeScript one, always at the same frame.
+// One animation in the Rattle player and in the TypeScript one. Those that play are at the same frame.
 import { createPlayer as createOther } from '../../ygg-animation/dist/index.js';
 import { createPlayer, loadModule } from '../web/player.js';
 
@@ -6,7 +6,8 @@ const module = loadModule(`${import.meta.env.BASE_URL}player.wasm`);
 
 export interface Facts { width: number; height: number; frameRate: number; inPoint: number; outPoint: number; leftOut: string[] }
 /** Milliseconds a frame that each player's own code takes. What the GPU does after isn't in it. */
-export interface Times { rattle: number; typescript: number }
+export interface Times { rattle?: number; typescript?: number }
+export interface Which { rattle: boolean; typescript: boolean }
 export type Pair = Awaited<ReturnType<typeof openPair>>;
 
 export async function openPair(mine: HTMLCanvasElement, other: HTMLCanvasElement, bytes: Uint8Array) {
@@ -20,26 +21,32 @@ export async function openPair(mine: HTMLCanvasElement, other: HTMLCanvasElement
     throw error;
   }
   const { width, height, frameRate, inPoint, outPoint, leftOut } = player;
-  const spent: Times = { rattle: 0, typescript: 0 };
-  let frames = 0;
+  const spent = { rattle: 0, typescript: 0 };
+  const frames = { rattle: 0, typescript: 0 };
+  const timed = (which: keyof Which, work: () => void) => {
+    const start = performance.now();
+    work();
+    spent[which] += performance.now() - start;
+    frames[which]++;
+  };
+  let last = inPoint;
   return {
     facts: { width, height, frameRate, inPoint, outPoint, leftOut } satisfies Facts,
-    draw(frame: number) {
+    /** Draws the frame in the players that are asked for. The others do no work. */
+    draw(frame: number, which: Which) {
       const size = [mine.clientWidth, mine.clientHeight].map((it) => Math.max(1, Math.round(it * devicePixelRatio)));
-      if (mine.width !== size[0] || mine.height !== size[1]) [mine.width, mine.height] = size;
-      const start = performance.now();
-      player.draw(frame);
-      const middle = performance.now();
-      second.seek(frame);
-      spent.rattle += middle - start;
-      spent.typescript += performance.now() - middle;
-      frames++;
+      const isResized = mine.width !== size[0] || mine.height !== size[1];
+      if (isResized) [mine.width, mine.height] = size;
+      if (which.rattle) last = frame;
+      // A new size clears the canvas, so a paused picture is drawn again. The TypeScript player does that itself.
+      if (which.rattle || isResized) timed('rattle', () => player.draw(last));
+      if (which.typescript) timed('typescript', () => second.seek(frame));
     },
-    /** The average since the last call. */
-    times(): Times | null {
-      if (!frames) return null;
-      const result = { rattle: spent.rattle / frames, typescript: spent.typescript / frames };
-      spent.rattle = spent.typescript = frames = 0;
+    /** The averages since the last call, without the players that drew nothing. */
+    times(): Times {
+      const average = (which: keyof Which) => (frames[which] ? spent[which] / frames[which] : undefined);
+      const result = { rattle: average('rattle'), typescript: average('typescript') };
+      spent.rattle = spent.typescript = frames.rattle = frames.typescript = 0;
       return result;
     },
     close() {
