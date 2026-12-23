@@ -32,6 +32,9 @@ const MOST_HELD: usize = 6;
 /// The most room that a mask's blur gets on each side.
 const MOST_PAD: f32 = 1024.0;
 
+/// How many numbers `fill.wgsl` has for each shape.
+const FACTS: usize = 16;
+
 /// The most clips inside each other that the stencil has bits for.
 pub const DEEPEST: usize = 3;
 
@@ -193,7 +196,7 @@ pub struct Plan {
     /// A place, and the number of the shape in `shapes`.
     pub vertices: Vec<Corner>,
     /// What `fill.wgsl` calls `Draw`.
-    pub shapes: Vec<[f32; 24]>,
+    pub shapes: Vec<[f32; FACTS]>,
     pub params: Vec<[f32; BLOCK]>,
     /// A place, and where it is in the picture.
     pub corners: Vec<[f32; 4]>,
@@ -202,6 +205,7 @@ pub struct Plan {
     pub ramps: Vec<u8>,
     pub ramps_sent: usize,
     ramp_of: HashMap<Vec<u32>, usize>,
+    last_ramp: Option<(Rc<Vec<Stop>>, usize)>,
     /// The whole picture's size, and the part of it that is being drawn.
     whole: (u32, u32),
     area: Area,
@@ -225,7 +229,7 @@ impl Plan {
     pub fn new() -> Plan {
         Plan {
             steps: Vec::new(), runs: Vec::new(), vertices: Vec::new(), shapes: Vec::new(), params: Vec::new(), corners: Vec::new(),
-            surfaces: Vec::new(), ramps: Vec::new(), ramps_sent: 0, ramp_of: HashMap::new(), whole: (0, 0), area: Area::default(), outline: Outline::new(),
+            surfaces: Vec::new(), ramps: Vec::new(), ramps_sent: 0, ramp_of: HashMap::new(), last_ramp: None, whole: (0, 0), area: Area::default(), outline: Outline::new(),
             turns: Turns { waiting: Vec::new(), tiles: Vec::new(), loose: Vec::new() }, waits: Waits::default(), alpha: 1.0, clips: Vec::new(),
         }
     }
@@ -243,6 +247,7 @@ impl Plan {
         if self.ramps.len() / 1024 > RAMP_KEPT {
             self.ramps.clear();
             self.ramp_of.clear();
+            self.last_ramp = None;
             self.ramps_sent = 0;
         }
         for it in &mut self.surfaces {
@@ -737,7 +742,7 @@ impl Plan {
     }
 
     /// Fills `outline` with a paint.
-    fn outlined(&mut self, even_odd: bool, paint: [f32; 24]) {
+    fn outlined(&mut self, even_odd: bool, paint: [f32; FACTS]) {
         let Some([x0, y0, x1, y1]) = self.outline.bounds() else { return };
         // Nothing of it would show.
         let around = self.clips.last().copied().unwrap_or(self.all());
@@ -865,22 +870,19 @@ impl Plan {
         }
     }
 
-    fn solid(&self, [r, g, b, a]: [f32; 4], alpha: f32) -> [f32; 24] {
+    fn solid(&self, [r, g, b, a]: [f32; 4], alpha: f32) -> [f32; FACTS] {
         let a = a * alpha;
-        let mut out = [0.0f32; 24];
-        out[8] = r * a;
-        out[9] = g * a;
-        out[10] = b * a;
-        out[11] = a;
-        out[17] = alpha;
-        out[18] = self.area.w as f32;
-        out[19] = self.area.h as f32;
-        out[20] = self.area.x as f32;
-        out[21] = self.area.y as f32;
+        let mut out = [0.0f32; FACTS];
+        out[..4].copy_from_slice(&[r * a, g * a, b * a, a]);
+        out[13] = alpha;
+        // Two numbers of 16 bits in each.
+        let area = self.area;
+        out[14] = f32::from_bits(area.x as u32 & 0xffff | (area.y as u32) << 16);
+        out[15] = f32::from_bits(area.w & 0xffff | area.h << 16);
         out
     }
 
-    fn paint(&mut self, d: &Draw) -> Option<[f32; 24]> {
+    fn paint(&mut self, d: &Draw) -> Option<[f32; FACTS]> {
         let alpha = d.alpha.clamp(0.0, 1.0) * self.alpha;
         let stops = match &d.paint {
             Paint::Solid([r, g, b]) => return Some(self.solid([*r as f32 / 255.0, *g as f32 / 255.0, *b as f32 / 255.0, 1.0], alpha)),
@@ -890,26 +892,31 @@ impl Plan {
             return stops.first().map(|it| self.solid(it.rgba, alpha));
         }
         let inverse = d.transform.invert()?;
-        let Some(row) = self.ramp(stops) else {
+        let row = match &self.last_ramp {
+            Some((of, row)) if Rc::ptr_eq(of, stops) => Some(*row),
+            _ => self.ramp(stops),
+        };
+        let Some(row) = row else {
             return Some(self.solid(stops[stops.len() - 1].rgba, alpha));
         };
+        self.last_ramp = Some((stops.clone(), row));
         let mut out = self.solid([0.0; 4], alpha);
         let matrix = [inverse.a, inverse.b, inverse.c, inverse.d, inverse.e, inverse.f];
         for i in 0..6 {
             out[i] = matrix[i] as f32;
         }
-        out[7] = row as f32;
         let (kind, ends) = match &d.paint {
             Paint::Radial { focal, center, radius, .. } => {
-                out[16] = *radius as f32;
+                out[12] = *radius as f32;
                 (2.0, [focal[0], focal[1], center[0], center[1]])
             }
             Paint::Linear { from, to, .. } => (1.0, [from[0], from[1], to[0], to[1]]),
             Paint::Solid(_) => (0.0, [0.0; 4]),
         };
         out[6] = kind;
+        out[7] = row as f32;
         for i in 0..4 {
-            out[12 + i] = ends[i] as f32;
+            out[8 + i] = ends[i] as f32;
         }
         Some(out)
     }

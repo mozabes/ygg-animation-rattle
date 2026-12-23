@@ -8,6 +8,7 @@ use crate::kept::Kept;
 use crate::modifiers::{offset_path, pucker_bloat, twist, zig_zag};
 use crate::properties::*;
 use crate::space3::*;
+use crate::trig::{atan2, sin_cos};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -394,7 +395,7 @@ impl<'a> Eval<'a> {
         let masks = drawn_masks(layer);
         let has_masks = !masks.is_empty();
         let has_matte = layer.matte_type != MatteType::None;
-        let filters = if layer.filters.is_some() { device_filters(layer, world, frame) } else { Vec::new() };
+        let filters = if layer.filters.iter().flatten().next().is_some() { device_filters(layer, world, frame) } else { Vec::new() };
         let filtered = !filters.is_empty();
         let op = blend_of(layer.blend_mode);
         let still = if is_shape_layer(layer) { self.still(comp, layer) } else { None };
@@ -551,8 +552,9 @@ impl<'a> Eval<'a> {
         match &layer.content {
             LayerContentT::ShapeLayer(_) => {
                 if let Some(st) = shapes {
+                    let mut known = None;
                     for style in &st.styles {
-                        draw_style(out, style, world, frame, alpha, blend);
+                        draw_style(out, style, world, frame, alpha, blend, &mut known);
                     }
                 }
             }
@@ -1116,7 +1118,8 @@ fn floor_u8(c: f64) -> u8 {
     (c * 255.0).floor().clamp(0.0, 255.0) as u8
 }
 
-fn draw_style(out: &mut Vec<Node>, style: &Style<'_>, world: Affine, frame: f64, alpha: f64, blend: sc::Blend) {
+/// `known` is the last gradient, which the copies of a repeater share.
+fn draw_style<'a>(out: &mut Vec<Node>, style: &Style<'a>, world: Affine, frame: f64, alpha: f64, blend: sc::Blend, known: &mut Option<(&'a ShapeT, Paint)>) {
     if style.elements.is_empty() {
         return;
     }
@@ -1136,6 +1139,14 @@ fn draw_style(out: &mut Vec<Node>, style: &Style<'_>, world: Affine, frame: f64,
         all => Rc::new(all.iter().flat_map(|e| Rc::unwrap_or_clone(relative(&e.borrow()))).collect()),
     };
     let alpha_of = |op: &ScalarValueT| (alpha * style.opacity * (resolve_scalar(op, frame, 100.0) / 100.0)).clamp(0.0, 1.0) as f32;
+    let mut gradient_once = |make: &dyn Fn() -> Paint| match known {
+        Some((of, paint)) if std::ptr::eq(*of, style.shape) => paint.clone(),
+        _ => {
+            let paint = make();
+            *known = Some((style.shape, paint.clone()));
+            paint
+        }
+    };
     match &style.shape.item {
         ShapeItemT::FillShape(f) => {
             let c = resolve_color(&f.color, frame);
@@ -1153,7 +1164,7 @@ fn draw_style(out: &mut Vec<Node>, style: &Style<'_>, world: Affine, frame: f64,
             out.push(Node::Draw(sc::Draw {
                 shape: sc::Shape::Fill { contours, rule: rule_of(g.rule) },
                 transform,
-                paint: gradient(
+                paint: gradient_once(&|| gradient(
                     g.gradient_type,
                     &g.start_point,
                     &g.end_point,
@@ -1162,7 +1173,7 @@ fn draw_style(out: &mut Vec<Node>, style: &Style<'_>, world: Affine, frame: f64,
                     &g.stops,
                     g.stops_keyframes.as_deref().unwrap_or(&[]),
                     frame,
-                ),
+                )),
                 alpha: alpha_of(&g.opacity),
                 blend,
             }));
@@ -1186,7 +1197,7 @@ fn draw_style(out: &mut Vec<Node>, style: &Style<'_>, world: Affine, frame: f64,
             if width <= 0.0 {
                 return;
             }
-            let paint = gradient(g.gradient_type, &g.start_point, &g.end_point, &g.highlight_length, &g.highlight_angle, &g.stops, g.stops_keyframes.as_deref().unwrap_or(&[]), frame);
+            let paint = gradient_once(&|| gradient(g.gradient_type, &g.start_point, &g.end_point, &g.highlight_length, &g.highlight_angle, &g.stops, g.stops_keyframes.as_deref().unwrap_or(&[]), frame));
             let stroke = stroke_style(width, g.line_cap, g.line_join, g.miter_limit, g.dashes.as_deref().unwrap_or(&[]), frame);
             let a = alpha_of(&g.opacity);
             for e in &style.elements {
@@ -1257,17 +1268,17 @@ fn gradient(
     let [sx, sy] = resolve_vector(start, frame, [0.0, 0.0]);
     let [ex, ey] = resolve_vector(end, frame, [0.0, 0.0]);
     let merged = resolve_gradient(stops, keyframes, frame);
-    let stops: Vec<sc::Stop> = merged
+    let stops: Rc<Vec<sc::Stop>> = Rc::new(merged
         .iter()
         .map(|&[pos, r, g, b, a]| {
             let p = if pos.is_finite() { pos.clamp(0.0, 1.0) } else { 0.0 };
             let ch = |c: f64| js_round(c * 255.0).clamp(0.0, 255.0) as f32 / 255.0;
             sc::Stop { position: p as f32, rgba: [ch(r), ch(g), ch(b), if a.is_finite() { a as f32 } else { 1.0 }] }
         })
-        .collect();
+        .collect());
     if kind == GradientType::Radial {
         let rad = (ex - sx).hypot(ey - sy);
-        let ang = (ey - sy).atan2(ex - sx);
+        let ang = atan2(ey - sy, ex - sx);
         let mut h = resolve_scalar(highlight_length, frame, 0.0) / 100.0;
         if h >= 1.0 {
             h = 0.99;
@@ -1275,8 +1286,8 @@ fn gradient(
             h = -0.99;
         }
         let a = resolve_scalar(highlight_angle, frame, 0.0) * DEG;
-        let fx = (ang + a).cos() * rad * h + sx;
-        let fy = (ang + a).sin() * rad * h + sy;
+        let (sin, cos) = sin_cos(ang + a);
+        let (fx, fy) = (cos * rad * h + sx, sin * rad * h + sy);
         Paint::Radial { focal: [fx, fy], center: [sx, sy], radius: rad, stops }
     } else {
         Paint::Linear { from: [sx, sy], to: [ex, ey], stops }

@@ -87,9 +87,9 @@ pub struct Stop {
 pub enum Paint {
     /// 8-bit channels (the player floors fills and rounds gradient stops, as Canvas 2D strings do).
     Solid([u8; 3]),
-    Linear { from: [f64; 2], to: [f64; 2], stops: Vec<Stop> },
+    Linear { from: [f64; 2], to: [f64; 2], stops: Rc<Vec<Stop>> },
     /// Two-point conical with a zero-radius focal circle: from `focal` out to the circle at `center`.
-    Radial { focal: [f64; 2], center: [f64; 2], radius: f64, stops: Vec<Stop> },
+    Radial { focal: [f64; 2], center: [f64; 2], radius: f64, stops: Rc<Vec<Stop>> },
 }
 
 #[derive(Clone, Debug, PartialEq)]

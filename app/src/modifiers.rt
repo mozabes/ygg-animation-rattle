@@ -414,7 +414,13 @@ pub fn twist(paths: &[Contour], degrees: f64, centre: Pt) -> Vec<Contour> {
             return p.clone();
         }
         let size = count * TWIST_STEPS + 1;
-        let mut out = Contour { v: vec![[0.0; 2]; size], o: vec![[0.0; 2]; size], i: vec![[0.0; 2]; size], closed: p.closed };
+        // Each point is set below.
+        let room = || {
+            let mut out: Vec<Pt> = Vec::with_capacity(size);
+            unsafe { out.set_len(size) };
+            out
+        };
+        let mut out = Contour { v: room(), o: room(), i: room(), closed: p.closed };
         let start = turn(p.v[0]);
         (out.v[0], out.o[0], out.i[0]) = (start, start, start);
         let mut at = 0;
