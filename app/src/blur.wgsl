@@ -11,6 +11,7 @@ struct Params {
 };
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var src: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
 
 @vertex
 fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -33,12 +34,28 @@ fn fragment(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
     let r = i32(ceil(3.0 * params.sigma));
     let d = vec2<i32>(params.dir);
-    var sum = vec4<f32>(0.0);
-    var total = 0.0;
-    for (var k = -r; k <= r; k++) {
-        let w = exp(-f32(k * k) / (2.0 * params.sigma * params.sigma));
-        sum += w * load(p + d * k);
-        total += w;
+    let scale = -1.0 / (2.0 * params.sigma * params.sigma);
+    var sum = load(p);
+    var total = 1.0;
+    let size = vec2<i32>(textureDimensions(src));
+    // Far from the edges, the sampler mixes two pixels by their weights.
+    let near = p - d * (r + 1);
+    let far = p + d * (r + 1);
+    if (all(near >= vec2<i32>(0)) && all(far < size)) {
+        for (var k = 1; k <= r; k += 2) {
+            let a = exp(f32(k * k) * scale);
+            let b = select(0.0, exp(f32((k + 1) * (k + 1)) * scale), k < r);
+            let w = a + b;
+            let step = params.dir * (f32(k) + b / w);
+            sum += w * (textureSampleLevel(src, samp, (pos.xy + step) / vec2<f32>(size), 0.0) + textureSampleLevel(src, samp, (pos.xy - step) / vec2<f32>(size), 0.0));
+            total += 2.0 * w;
+        }
+        return sum / total;
+    }
+    for (var k = 1; k <= r; k++) {
+        let w = exp(f32(k * k) * scale);
+        sum += w * (load(p + d * k) + load(p - d * k));
+        total += 2.0 * w;
     }
     return sum / total;
 }

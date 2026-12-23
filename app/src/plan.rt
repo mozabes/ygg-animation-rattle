@@ -168,8 +168,8 @@ pub enum Step {
 /// Something of a size to draw on.
 pub struct Surface {
     pub size: (u32, u32),
-    /// Only copied to, and never drawn on.
-    pub is_copy: bool,
+    /// It has one sample a pixel and no stencil, so no shapes are drawn on it.
+    pub is_flat: bool,
     /// Where it is in the picture now.
     area: Area,
     taken: bool,
@@ -274,10 +274,10 @@ impl Plan {
 
     // ─── Surfaces ────────────────────────────────────────────────────────
 
-    fn take_of(&mut self, size: (u32, u32), is_copy: bool) -> usize {
-        let found = self.surfaces.iter().position(|it| !it.taken && it.size == size && it.is_copy == is_copy);
+    fn take_of(&mut self, size: (u32, u32), is_flat: bool) -> usize {
+        let found = self.surfaces.iter().position(|it| !it.taken && it.size == size && it.is_flat == is_flat);
         let i = found.unwrap_or_else(|| {
-            self.surfaces.push(Surface { size, is_copy, area: self.area, taken: false, idle: 0, fresh: false });
+            self.surfaces.push(Surface { size, is_flat, area: self.area, taken: false, idle: 0, fresh: false });
             self.surfaces.len() - 1
         });
         let it = &mut self.surfaces[i];
@@ -452,16 +452,21 @@ impl Plan {
         if !it.masks.is_empty() && marks(&it.masks) {
             self.keep_inside(own, Marks::Masks(&it.masks));
         }
-        self.flush(own);
         if !it.masks.is_empty() && !marks(&it.masks) {
             self.masks(own, &it.masks);
+        }
+        if !it.filters.is_empty() {
+            self.flush(own);
         }
         for filter in &it.filters {
             own = self.filter(own, filter);
         }
         if let Some(matte) = &it.matte {
-            let source = self.take();
-            self.nodes(source, &matte.source, pictures);
+            let source = self.aside(|it| {
+                let source = it.take();
+                it.nodes(source, &matte.source, pictures);
+                source
+            });
             let (put, luma, inverted) = match matte.kind {
                 MatteKind::Alpha => (Put::Inside, 0.0, 0.0),
                 MatteKind::InvertedAlpha => (Put::Outside, 0.0, 0.0),
@@ -471,27 +476,36 @@ impl Plan {
             self.put(put, own, source, [1.0, luma, inverted]);
             self.give_back(source);
         }
+        self.flush(own);
         own
     }
 
     /// Masks that are soft, or let some of the layer through.
     fn masks(&mut self, own: usize, masks: &[Mask]) {
-        let how = |mask: &Mask| match mask.mode {
-            MaskMode::Add => Put::Over,
-            MaskMode::Subtract => Put::Outside,
-            MaskMode::Intersect => Put::Inside,
-            MaskMode::Difference => Put::Either,
-        };
-        let numbers = |mask: &Mask| [mask.opacity.clamp(0.0, 1.0), 0.0, mask.inverted as u32 as f32];
         // If each mask only takes away from what the ones before it left, the layer itself can lose that.
         if masks[0].mode != MaskMode::Difference && masks[1..].iter().all(|it| matches!(it.mode, MaskMode::Subtract | MaskMode::Intersect)) {
             for mask in masks {
-                let one = self.coverage(mask);
-                self.put(if mask.mode == MaskMode::Subtract { Put::Outside } else { Put::Inside }, own, one, numbers(mask));
+                let one = self.aside(|it| it.coverage(mask));
+                self.put(if mask.mode == MaskMode::Subtract { Put::Outside } else { Put::Inside }, own, one, numbers_of(mask));
                 self.give_back(one);
             }
             return;
         }
+        let all = self.aside(|it| it.all_masks(masks));
+        self.put(Put::Inside, own, all, [1.0, 0.0, 0.0]);
+        self.give_back(all);
+    }
+
+    /// Does something on other surfaces, before what waits for this one.
+    fn aside<T>(&mut self, draw: impl FnOnce(&mut Plan) -> T) -> T {
+        self.lay();
+        let waits = std::mem::take(&mut self.waits);
+        let made = draw(self);
+        self.waits = waits;
+        made
+    }
+
+    fn all_masks(&mut self, masks: &[Mask]) -> usize {
         let all = self.take();
         if matches!(masks[0].mode, MaskMode::Subtract | MaskMode::Intersect) {
             self.outline.clear();
@@ -500,11 +514,10 @@ impl Plan {
         }
         for mask in masks {
             let one = self.coverage(mask);
-            self.put(how(mask), all, one, numbers(mask));
+            self.put(put_of(mask), all, one, numbers_of(mask));
             self.give_back(one);
         }
-        self.put(Put::Inside, own, all, [1.0, 0.0, 0.0]);
-        self.give_back(all);
+        all
     }
 
     /// What one mask covers.
@@ -686,7 +699,7 @@ impl Plan {
                 let mut own = own;
                 for (x, y, sigma) in [(1.0, 0.0, sx), (0.0, 1.0, sy)] {
                     if sigma > SHARP {
-                        let next = self.take();
+                        let next = self.take_of((self.area.w, self.area.h), true);
                         self.pass(Put::Blur, next, own, None, start(&[x, y, sigma]));
                         self.give_back(own);
                         own = next;
@@ -695,7 +708,7 @@ impl Plan {
                 own
             }
             Filter::Shadow { rgba: [r, g, b, a], sigma, dx, dy } => {
-                let mut shadow = self.take();
+                let mut shadow = self.take_of((self.area.w, self.area.h), true);
                 self.pass(Put::Blur, shadow, own, None, start(&[0.0, 0.0, 0.0, 1.0, r * a, g * a, b * a, a, dx, dy]));
                 shadow = self.filter(shadow, &Filter::Blur { sx: sigma, sy: sigma });
                 self.put(Put::Over, shadow, own, [1.0, 0.0, 0.0]);
@@ -963,6 +976,7 @@ impl Plan {
         // Where `from` isn't, there is nothing, and that matters to some of these.
         let is_whole = put == Put::Inside || inverted > 0.0;
         let params = self.blit(self.surfaces[on].area, from, [opacity, luma, inverted, 0.0], is_whole);
+        self.flush(on);
         self.pass(put, on, from, None, params);
     }
 
@@ -1056,6 +1070,19 @@ fn is_plain(node: &Node) -> bool {
         Node::Clip(c) => c.body.iter().all(is_plain),
         Node::Slot(_) | Node::Plane(_) => true,
     }
+}
+
+fn put_of(mask: &Mask) -> Put {
+    match mask.mode {
+        MaskMode::Add => Put::Over,
+        MaskMode::Subtract => Put::Outside,
+        MaskMode::Intersect => Put::Inside,
+        MaskMode::Difference => Put::Either,
+    }
+}
+
+fn numbers_of(mask: &Mask) -> [f32; 3] {
+    [mask.opacity.clamp(0.0, 1.0), 0.0, mask.inverted as u32 as f32]
 }
 
 fn meet(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {

@@ -52,12 +52,8 @@ struct Canvas {
 struct Pipelines {
     /// For each kind and depth, once it is used. After the fills are layers, warped ones and pictures.
     runs: Vec<Option<Pipeline>>,
-    over: Pipeline,
-    inside: Pipeline,
-    outside: Pipeline,
-    either: Pipeline,
-    blend: Pipeline,
-    blur: Pipeline,
+    /// For each `Put`, onto a flat surface and onto another.
+    puts: [[Pipeline; 2]; 6],
     show: Pipeline,
 }
 
@@ -106,7 +102,7 @@ impl Renderer {
         let uniform = Binding::UniformAt(SEEN);
         let fill_layout = Layout::new(&[Binding::Storage, Binding::Sampler, Binding::Texture]);
         let put_layout = Layout::new(&[uniform, Binding::Sampler, Binding::Texture, Binding::Texture]);
-        let blur_layout = Layout::new(&[uniform, Binding::TextureLoad]);
+        let blur_layout = Layout::new(&[uniform, Binding::Texture, Binding::Sampler]);
 
         let shaders = Shaders {
             fill: Shader::new(include_str!("fill.wgsl")), blit: Shader::new(include_str!("blit.wgsl")),
@@ -114,15 +110,22 @@ impl Renderer {
         };
         let over = Some((Factor::One, Factor::OneMinusSourceAlpha));
         let plain = Options { fragment: "fragment", format: Format::Rgba8, samples: SAMPLES, blend: over, writes_color: true, stencil: Some(Stencil::Keep) };
-        let blit = |blend| Pipeline::with(&shaders.blit, &put_layout, &[], Options { blend: Some(blend), ..plain });
+        // With one sample a pixel, and with more.
+        let both = |shader, layout, options: Options| {
+            [Options { samples: 1, stencil: None, ..options }, options].map(|it| Pipeline::with(shader, layout, &[], it))
+        };
+        let blit = |source, target| both(&shaders.blit, &put_layout, Options { blend: Some((source, target)), ..plain });
         let pipelines = Pipelines {
             runs: (0..(FILLS + 3) * (DEEPEST + 1)).map(|_| None).collect(),
-            over: blit((Factor::One, Factor::OneMinusSourceAlpha)),
-            inside: blit((Factor::Zero, Factor::SourceAlpha)),
-            outside: blit((Factor::Zero, Factor::OneMinusSourceAlpha)),
-            either: blit((Factor::OneMinusTargetAlpha, Factor::OneMinusSourceAlpha)),
-            blend: Pipeline::with(&shaders.blit, &put_layout, &[], Options { fragment: "blend", blend: None, ..plain }),
-            blur: Pipeline::with(&Shader::new(include_str!("blur.wgsl")), &blur_layout, &[], Options { blend: None, ..plain }),
+            // In the order of `Put`.
+            puts: [
+                blit(Factor::One, Factor::OneMinusSourceAlpha),
+                blit(Factor::Zero, Factor::SourceAlpha),
+                blit(Factor::Zero, Factor::OneMinusSourceAlpha),
+                blit(Factor::OneMinusTargetAlpha, Factor::OneMinusSourceAlpha),
+                both(&shaders.blit, &put_layout, Options { fragment: "blend", blend: None, ..plain }),
+                both(&Shader::new(include_str!("blur.wgsl")), &blur_layout, Options { blend: None, ..plain }),
+            ],
             show: Pipeline::with(&shaders.blit, &put_layout, &[], Options { format: Format::Canvas, samples: 1, blend: None, stencil: None, ..plain }),
         };
         Renderer {
@@ -205,9 +208,9 @@ impl Renderer {
         for i in self.canvases.len()..self.plan.surfaces.len() {
             let surface = &self.plan.surfaces[i];
             let (width, height) = surface.size;
-            let samples = if surface.is_copy { None } else { Some(Texture::new(width, height, Format::Rgba8, SAMPLES)) };
+            let samples = if surface.is_flat { None } else { Some(Texture::new(width, height, Format::Rgba8, SAMPLES)) };
             self.canvases.push(Canvas { samples, pixels: Texture::new(width, height, Format::Rgba8, 1) });
-            if !self.stencils.iter().any(|it| (it.width, it.height) == surface.size) {
+            if !surface.is_flat && !self.stencils.iter().any(|it| (it.width, it.height) == surface.size) {
                 self.stencils.push(Texture::new(width, height, Format::Stencil8, SAMPLES));
             }
         }
@@ -234,7 +237,7 @@ impl Renderer {
         let params = Item::Part(&self.params.buffer, SEEN);
         let from = &self.canvases[reads.from].pixels;
         let group = if reads.is_blur {
-            BindGroup::of(&self.blur_layout, &[params, Item::Texture(from)])
+            BindGroup::of(&self.blur_layout, &[params, Item::Texture(from), Item::Sampler(&self.smooth)])
         } else {
             let backdrop = &self.canvases[reads.backdrop.unwrap_or(reads.from)].pixels;
             let sampler = if reads.smooth { &self.smooth } else { &self.exact };
@@ -271,7 +274,11 @@ impl Renderer {
         let canvas = &self.canvases[on];
         let size = self.plan.surfaces[on].size;
         let stencil = self.stencils.iter().find(|it| (it.width, it.height) == size);
-        let pass = commands.pass(Target { color: canvas.samples.as_ref(), resolve: Some(&canvas.pixels), clear: if clear { Some(EMPTY) } else { None }, stencil });
+        let clear = if clear { Some(EMPTY) } else { None };
+        let pass = commands.pass(match &canvas.samples {
+            Some(samples) => Target { color: Some(samples), resolve: Some(&canvas.pixels), clear, stencil },
+            None => Target { color: Some(&canvas.pixels), resolve: None, clear, stencil: None },
+        });
         *open = Some((on, pass));
     }
 
@@ -288,15 +295,9 @@ impl Renderer {
         match *step {
             Step::Clear { .. } | Step::Copy { .. } => {}
             Step::Draw { runs: (from, to), .. } => self.runs(pass, &self.plan.runs[from..to]),
-            Step::Put { put, from, backdrop, params, .. } => {
-                pass.pipeline(match put {
-                    Put::Over => &self.pipelines.over,
-                    Put::Inside => &self.pipelines.inside,
-                    Put::Outside => &self.pipelines.outside,
-                    Put::Either => &self.pipelines.either,
-                    Put::Blend => &self.pipelines.blend,
-                    Put::Blur => &self.pipelines.blur,
-                });
+            Step::Put { put, on, from, backdrop, params, .. } => {
+                let [flat, full] = &self.pipelines.puts[put as usize];
+                pass.pipeline(if self.plan.surfaces[on].is_flat { flat } else { full });
                 pass.bind_at(&self.groups[&Reads { from, backdrop, is_blur: put == Put::Blur, smooth: false }], params as u32 * STRIDE);
                 pass.draw(if put == Put::Blur { 3 } else { 6 }, 1);
             }
