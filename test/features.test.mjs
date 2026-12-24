@@ -287,6 +287,33 @@ test("pictures are swapped and put back", async () => {
   assert.ok((await difference(0)) <= 0.3);
 });
 
+test("a picture can be a texture, large or small, and is copied each time", async () => {
+  const it = file([{ type: "image", name: "photo", refId: "photo", position: [60, 40] }, under], { images: [{ id: "photo", uri: "/ygg-animation/none.png", width: 80, height: 60 }] });
+  for (const scale of [1, 5]) {
+    await its.page.evaluate(async (it, scale) => {
+      const device = await (await navigator.gpu.requestAdapter()).requestDevice();
+      await window.show(it, it, { gpuDevice: device }, {});
+      const canvas = document.createElement("canvas"), pen = canvas.getContext("2d");
+      const size = [canvas.width, canvas.height] = [80 * scale, 60 * scale];
+      const texture = device.createTexture({ size, format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
+      // The second colour is the one to see.
+      for (const color of ["#0044ff", "#ffcc00"]) {
+        pen.fillStyle = color;
+        pen.fillRect(0, 0, ...size);
+        pen.fillStyle = "#fff";
+        pen.fillRect(20 * scale, 20 * scale, 30 * scale, 20 * scale);
+        device.queue.copyExternalImageToTexture({ source: canvas }, { texture, premultipliedAlpha: true }, size);
+        window.players[0].setTexture("photo", texture);
+      }
+      window.players[0].seek(0);
+      await window.players[1].setImage("photo", canvas);
+    }, it, scale);
+    assert.ok((await difference(0)) <= 0.3, `${scale} times as large`);
+    await its.page.evaluate(() => { window.players[0].setTexture("photo", null); window.players[0].seek(0); });
+    assert.ok((await difference(0)) > 5, "the file's own is back");
+  }
+});
+
 // ─── The player ──────────────────────────────────────────────────────────
 
 test("plays, loops, ends, and plays a marker", async () => {

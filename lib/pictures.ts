@@ -1,7 +1,8 @@
 /** The file's pictures: ygg-animation loads and swaps them, and this gives them to the GPU. */
-import { ImageStore, type ImageSources, type LoadedImage } from '../../ygg-animation/src/player/images.js';
+import { ImageStore, type ImageInput, type ImageSources, type LoadedImage } from '../../ygg-animation/src/player/images.js';
 import type { AnimationT } from '../../ygg-animation/src/schema/ygg-animation.js';
 import type { Core } from './core.js';
+import { fillLevels, openLevels } from './shrink.js';
 
 type Picture = Parameters<Core['setPicture']>[1][number];
 
@@ -32,12 +33,15 @@ export function createPictures(core: Core, sources: ImageSources, onChange: () =
   const { images } = core.facts;
   const files = { images: images.map((it, i) => ({ ...it, data: core.data('image', i) })) };
   let given = new Map<number, LoadedImage | undefined>();
+  /** What the pictures that are textures of the page are copied to. */
+  const textures = new Map<number, any[]>();
 
   /** Gives the GPU the pictures that are new. */
   const give = () => {
     images.forEach(({ id }, i) => {
+      if (textures.has(i)) return;
       const it = store.loaded.get(id);
-      if (it === given.get(i)) return;
+      if (given.has(i) && it === given.get(i)) return;
       given.set(i, it);
       if (!it) return core.setPicture(i, [], [], images[i].width, images[i].height);
       const image = it.image as Picture & { naturalHeight?: number };
@@ -57,7 +61,28 @@ export function createPictures(core: Core, sources: ImageSources, onChange: () =
   });
   return {
     ids: store.ids,
-    set: store.set.bind(store),
+    set(id: string, source: ImageInput | null) {
+      const index = images.findIndex((it) => it.id === id);
+      if (textures.delete(index)) given.delete(index);
+      return store.set(id, source);
+    },
+    /** Copies a texture of the same device. Its smaller copies are kept, and filled again each time. */
+    setTexture(id: string, source: any) {
+      const index = images.findIndex((it) => it.id === id);
+      if (index < 0) return;
+      if (!source) {
+        if (textures.delete(index)) given.delete(index);
+        return give();
+      }
+      let levels = textures.get(index);
+      if (levels?.[0].width !== source.width || levels?.[0].height !== source.height) {
+        levels = openLevels(core.device, source.width, source.height);
+        textures.set(index, levels);
+        const { width, height } = images[index];
+        core.setTextures(index, levels, width || source.width, height || source.height);
+      }
+      fillLevels(core.device, source, levels!);
+    },
     /** Resolves to whether there is anything to draw. */
     async load(): Promise<boolean> {
       await store.loadAll();
@@ -68,6 +93,7 @@ export function createPictures(core: Core, sources: ImageSources, onChange: () =
     connect(next: Core) {
       core = next;
       given = new Map();
+      textures.clear();
       give();
     },
     destroy: () => store.destroy(),

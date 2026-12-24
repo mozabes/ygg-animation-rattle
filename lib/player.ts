@@ -18,6 +18,8 @@ import { createPictures } from './pictures.js';
 import { createStage, targetOf, unhostedSlots } from './stage.js';
 
 export type { ImageInput, PlayerSlot };
+/** A `GPUTexture`. */
+export type GpuTextureInput = { readonly width: number; readonly height: number; createView(): unknown };
 
 // ─── Types ───────────────────────────────────────────────────────────────
 
@@ -92,6 +94,11 @@ export interface YggPlayer {
   setOverrides(overrides: Overrides | null): void;
   /** Show `source` for the image `id` (null: the file's own picture) and redraw. Give a canvas again when it has changed. */
   setImage(id: string, source: ImageInput | null): Promise<void>;
+  /**
+   * Show a texture of `options.gpuDevice` for the image `id` (null: the file's own picture). It is copied on the GPU, which takes
+   * no time to speak of, and it is seen from the next frame that is drawn. It needs `TEXTURE_BINDING`.
+   */
+  setTexture(id: string, texture: GpuTextureInput | null): void;
   /** Ids of the file's images. */
   readonly imageIds: string[];
   /** Measure the canvas again and redraw (done by itself when its size changes). */
@@ -365,6 +372,9 @@ export function createPlayerFromAnimation(target: HTMLElement, file: YggFile, op
     },
 
     setImage: pictures.set,
+    setTexture(id, texture) {
+      if (!isDestroyed && !isLost) pictures.setTexture(id, texture);
+    },
     imageIds: pictures.ids,
 
     async setGpuSlots(content) {

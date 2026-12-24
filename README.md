@@ -57,6 +57,8 @@ What differs from ygg-animation:
 - `createPlayer` returns a promise. `decode(bytes)` reads a file once for many players, and
   `createPlayerFromAnimation(target, file)` then makes each at once.
 - `setImage` copies the picture. Call it again when a canvas that you gave has changed.
+- `setTexture(id, texture)` shows a texture of the `gpuDevice` that you gave, for a picture that is new each frame.
+  It never leaves the GPU, and is seen from the next frame that is drawn.
 - `cache` does nothing, and there is no `player.stats()`.
 - React has `YggAnimation`, but not `PlayerProvider` and its parts. Vue, Solid and Svelte have no component of
   their own, so use the element there.

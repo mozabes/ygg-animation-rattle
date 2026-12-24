@@ -110,6 +110,12 @@ export function createCore(module: WebAssembly.Module, device: GpuDevice, bytes:
       its.size_picture(player, index, width, height);
       levels.forEach((it, i) => its.add_picture(player, index, gpu.addTexture(it, ...sizes[i]), ...sizes[i]));
     },
+    /** The same with textures of this device, which belong to the wasm from now on. */
+    setTextures(index: number, levels: { width: number; height: number }[], width: number, height: number) {
+      its.drop_picture(player, index);
+      its.size_picture(player, index, width, height);
+      for (const it of levels) its.add_picture(player, index, gpu.takeTexture(it), it.width, it.height);
+    },
     setView: (sx: number, sy: number, x: number, y: number) => its.set_view(player, sx, sy, x, y),
     /** What is kept between frames may be out of date. */
     forget: () => its.forget(),
