@@ -314,6 +314,35 @@ test("a picture can be a texture, large or small, and is copied each time", asyn
   }
 });
 
+test("a painter draws one file after another, each as a player would", async () => {
+  const files = [[under], [{ ...under, position: [50, 50] }]].map((it) => file(it));
+  its.problems.length = 0;
+  const seen = await its.page.evaluate(async (files) => {
+    const device = await (await navigator.gpu.requestAdapter()).requestDevice(), format = navigator.gpu.getPreferredCanvasFormat(), size = [400, 300];
+    const make = () => device.createTexture({ size, format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+    const read = async (texture) => {
+      const buffer = device.createBuffer({ size: 1792 * 300, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }), encoder = device.createCommandEncoder();
+      encoder.copyTextureToBuffer({ texture }, { buffer, bytesPerRow: 1792 }, size);
+      device.queue.submit([encoder.finish()]);
+      await buffer.mapAsync(GPUMapMode.READ);
+      return [...new Uint8Array(buffer.getMappedRange())];
+    };
+    const bytes = files.map((it) => window.other.packAnimation(window.other.parseYgga(it)));
+    // Each on a painter of its own, and then both on the same.
+    const alone = [];
+    for (const it of bytes) { const painter = await window.mine.createPainter(device), to = make(); painter.draw(to, it); alone.push(await read(to)); painter.destroy(); }
+    const painter = await window.mine.createPainter(device), to = make(), together = [];
+    for (const it of bytes) { painter.draw(to, it); together.push(await read(to)); }
+    let threw = false;
+    try { painter.draw(to, new Uint8Array(40)); } catch { threw = true; }
+    painter.draw(to, bytes[0]);
+    together.push(await read(to));
+    const same = (a, b) => a.every((it, i) => it === b[i]);
+    return { filled: alone[0].some((it) => it > 0), differ: !same(...alone), first: same(alone[0], together[0]), second: same(alone[1], together[1]), again: same(alone[0], together[2]), threw };
+  }, files);
+  assert.deepEqual(seen, { filled: true, differ: true, first: true, second: true, again: true, threw: true });
+});
+
 // ─── The player ──────────────────────────────────────────────────────────
 
 test("plays, loops, ends, and plays a marker", async () => {

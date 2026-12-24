@@ -55,6 +55,28 @@ pub unsafe extern "C" fn open(room: *mut Vec<u8>) -> *mut Player {
     }
 }
 
+/// Puts another file in place of this one, and keeps what was made on the GPU. False, with nothing changed, if it can't be played.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn change(player: *mut Player, room: *mut Vec<u8>) -> bool {
+    let file = unsafe { Box::from_raw(room) };
+    match crate::read::decode(&file) {
+        Ok(animation) => {
+            let player = unsafe { &mut *player };
+            player.animation = animation;
+            player.stage = None;
+            player.documents.clear();
+            driven::clear();
+            crate::eval::forget();
+            true
+        }
+        Err(problem) => {
+            let text = problem.text();
+            unsafe { js::js_problem(text.as_ptr(), text.len()) };
+            false
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn close(player: *mut Player) {
     drop(unsafe { Box::from_raw(player) });

@@ -64,6 +64,16 @@ What differs from ygg-animation:
   their own, so use the element there.
 - Both elements are called `ygg-animation`, so import one of them on a page.
 
+## Drawings that are made while the page runs
+
+`createPainter(device)` draws a `.yggab` file into a texture, and then another one, without setting up anything again. An
+editor can make a small file of each drawing and show it as it will be played:
+
+```js
+const painter = await createPainter(device);
+painter.draw(texture, packAnimation(animation), 0);
+```
+
 ## The wasm file
 
 `player.wasm` is loaded from beside the JavaScript, which bundlers understand. Two cases need more:

@@ -94,6 +94,10 @@ export function createCore(module: WebAssembly.Module, device: GpuDevice, bytes:
   return {
     device,
     facts,
+    /** Puts another file in place of this one, without new pipelines. `facts` stays that of the first. */
+    change(bytes: Uint8Array) {
+      if (!its.change(player, room(bytes))) throw new Error(said);
+    },
     /** Makes the shaders and pipelines, once. */
     prepare() {
       if (!isReady) its.prepare(player);
