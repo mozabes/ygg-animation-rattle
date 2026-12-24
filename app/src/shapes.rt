@@ -1,0 +1,11 @@
+//! The parts that know about outlines, as a library of their own: `ygg-flow` builds its shapes with the same
+//! geometry that this player draws. The player itself starts at `main.rt`.
+#![dialect(Rust)]
+#![allow(dead_code)]
+
+pub mod affine;
+pub mod boolean;
+pub mod geometry;
+pub mod scene;
+pub mod space;
+pub mod trig;
